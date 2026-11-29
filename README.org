@@ -6,7 +6,8 @@
 #+OPTIONS: toc:nil num:nil
 #+STARTUP: overview
 
-[[https://jointhefreeworld.org/ggg/dist/scheme-guile.svg]] [[https://jointhefreeworld.org/ggg/dist/gnu-guix.svg]] [[https://jointhefreeworld.org/ggg/dist/maak.svg]] [[https://jointhefreeworld.org/ggg/dist/sqlite.svg]] [[https://jointhefreeworld.org/ggg/dist/postgresql.svg]] [[https://jointhefreeworld.org/ggg/dist/mysql.svg]] [[https://jointhefreeworld.org/ggg/dist/license-mit.svg]] [[https://jointhefreeworld.org/ggg/dist/github.svg]]
+[[./badges/scheme-guile.svg]] [[./badges/gnu-guix.svg]] [[./badges/maak.svg]] [[./badges/db-sqlite.svg]] [[./badges/db-postgresql.svg]]
+[[./badges/db-mysql.svg]] [[./badges/license-mit.svg]] [[./badges/vcs-github.svg]]
 
 #+attr_html: :width 160 :alt Mutastructura logo
 [[file:logo.svg]]
