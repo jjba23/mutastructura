@@ -54,7 +54,10 @@ on legible, maintainable tests.  Veritas shuffles tests and runs them
 concurrently by default.")
     (license license:expat)))
 
-(packages->manifest (list maak
+(packages->manifest (list ;; `maak.scm' reaches for APIs the current release has,
+                          ;; and the `maak' binding Guix carries is older, so the
+                          ;; name is resolved against the pinned channels.
+                          (specification->package "maak")
                           guile-3.0-latest
                           guile-dbi
                           guile-dbd-sqlite3

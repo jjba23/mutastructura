@@ -1,3 +1,11 @@
+mutastructura (0.9.19-1) unstable; urgency=medium
+
+  * Pin the jointhefreeworld channel at its v2.0.2 revision, which
+    carries guile-dokgen 0.23.2 and the rest of the collection at
+    the same commit.
+
+ -- Josep Bigorra <jjbigorra@gmail.com>  Sun, 29 Nov 2026 21:20:00 +0100
+
 mutastructura (0.9.18-1) unstable; urgency=medium
 
   * Sync with upstream 0.9.18.

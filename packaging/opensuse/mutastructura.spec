@@ -20,7 +20,7 @@
 %global debug_package %{nil}
 
 Name:           mutastructura
-Version:        0.9.18
+Version:        0.9.19
 Release:        0
 Summary:        Relational database schema migrations in Guile Scheme
 License:        MIT

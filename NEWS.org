@@ -20,6 +20,16 @@ This project adheres loosely to [[https://semver.org/spec/v2.0.0.html][Semantic 
 
 *[Released]*
 
+** v0.9.19 (2026-11-29)
+
+A pin release: the channel moves to its v2.0.2 revision.  The manifest now
+takes `maak' from the pinned channel rather than from the older copy Guix
+carries, which is the release the project's tasks are written against.
+
+*** Changed
+
+- The pinned Guix channel is jointhefreeworld v2.0.2, and `maak' comes from it.
+
 ** v0.9.18 (2026-11-26)
 
 *** Changed
