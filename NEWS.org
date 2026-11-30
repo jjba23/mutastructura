@@ -20,6 +20,15 @@ This project adheres loosely to [[https://semver.org/spec/v2.0.0.html][Semantic 
 
 *[Released]*
 
+** v0.9.20 (2026-11-30)
+
+The badges are the crystal-glass set of ggg 2.4.0.  Nothing in the library, the
+command line or a file format changes.
+
+*** Changed
+
+- The badges under =badges/= are the crystal-glass set of ggg 2.4.0.
+
 ** v0.9.19 (2026-11-29)
 
 A pin release: the channel moves to its v2.0.2 revision.  The manifest now
