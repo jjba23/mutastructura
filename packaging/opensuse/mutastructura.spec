@@ -20,7 +20,7 @@
 %global debug_package %{nil}
 
 Name:           mutastructura
-Version:        0.9.21
+Version:        0.9.22
 Release:        0
 Summary:        Relational database schema migrations in Guile Scheme
 License:        MIT
@@ -104,3 +104,5 @@ cp -r resources/. "%{buildroot}%{_datadir}/mutastructura/resources/"
 %{_datadir}/mutastructura/resources
 
 %changelog
+* Mon Nov 30 2026 Josep Bigorra <jjbigorra@gmail.com> - 0.9.22
+- The release logic is one ritual, the same in every project: `maak release' writes the copies, the notes, the commit, the tag, the push and the release on the forge.

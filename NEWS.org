@@ -138,3 +138,9 @@ GitHub, and the pipeline runs on GitHub Actions instead of Woodpecker.
 
 - This file.  Release notes live here from now on, so the README no longer
   needs to say what changed.
+** 0.9.22 (2026-11-30)
+
+*** Changed
+
+- The release logic is one ritual, the same in every project: `maak release' writes the copies, the notes, the commit, the tag, the push and the release on the forge.
+
