@@ -20,6 +20,12 @@ This project adheres loosely to [[https://semver.org/spec/v2.0.0.html][Semantic 
 
 *[Released]*
 
+** v0.9.21 (2026-11-30)
+
+*** Changed
+
+- Continuous integration: every pull request now runs the suite on Byggsteg.
+
 ** v0.9.20 (2026-11-30)
 
 The badges are the crystal-glass set of ggg 2.4.0.  Nothing in the library, the

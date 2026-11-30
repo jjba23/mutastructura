@@ -1,3 +1,9 @@
+mutastructura (0.9.21-1) unstable; urgency=medium
+
+  * Continuous integration: every pull request now runs the suite on Byggsteg.
+
+ -- Josep Bigorra <jjbigorra@gmail.com>  Mon, 30 Nov 2026 13:15:59 +0100
+
 mutastructura (0.9.20-1) unstable; urgency=medium
 
   * The badges under badges/ are the crystal-glass set of ggg 2.4.0.
