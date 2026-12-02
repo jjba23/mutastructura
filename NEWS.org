@@ -20,6 +20,12 @@ This project adheres loosely to [[https://semver.org/spec/v2.0.0.html][Semantic 
 
 *[Released]*
 
+** v0.9.24 (2026-12-02)
+
+*** Changed
+
+- Every asset ~dokgen~ writes is copied beside the chapter, so a published API reference no longer 404s on ~dokgen-index.json~ and ~dokgen-mermaid.js~.
+
 ** v0.9.23 (2026-12-02)
 
 *** Changed
