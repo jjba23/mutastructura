@@ -20,6 +20,12 @@ This project adheres loosely to [[https://semver.org/spec/v2.0.0.html][Semantic 
 
 *[Released]*
 
+** v0.9.25 (2026-12-02)
+
+*** Changed
+
+- The channel is pinned at jointhefreeworld 2.0.10, which carries guile-dokgen 0.23.8: a reference page asks for its manual's index once for the page rather than once per definition.
+
 ** v0.9.24 (2026-12-02)
 
 *** Changed

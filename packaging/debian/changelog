@@ -1,3 +1,9 @@
+mutastructura (0.9.25-1) unstable; urgency=medium
+
+  * The channel is pinned at jointhefreeworld 2.0.10, which carries guile-dokgen 0.23.8: a reference page asks for its manual's index once for the page rather than once per definition.
+
+ -- Josep Bigorra <jjbigorra@gmail.com>  Wed, 02 Dec 2026 19:19:57 +0100
+
 mutastructura (0.9.24-1) unstable; urgency=medium
 
   * Every asset ~dokgen~ writes is copied beside the chapter, so a published API reference no longer 404s on ~dokgen-index.json~ and ~dokgen-mermaid.js~.
