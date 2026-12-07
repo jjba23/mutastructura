@@ -20,7 +20,7 @@
 %global debug_package %{nil}
 
 Name:           mutastructura
-Version:        0.9.25
+Version:        0.9.26
 Release:        0
 Summary:        Relational database schema migrations in Guile Scheme
 License:        MIT
@@ -104,6 +104,8 @@ cp -r resources/. "%{buildroot}%{_datadir}/mutastructura/resources/"
 %{_datadir}/mutastructura/resources
 
 %changelog
+* Mon Dec 07 2026 Josep Bigorra <jjbigorra@gmail.com> - 0.9.26
+- Pin Guix master and the channel that carries jointhefreeworld 2.0.14, and relock the flake inputs.
 * Wed Dec 02 2026 Josep Bigorra <jjbigorra@gmail.com> - 0.9.25
 - The channel is pinned at jointhefreeworld 2.0.10, which carries guile-dokgen 0.23.8: a reference page asks for its manual's index once for the page rather than once per definition.
 * Wed Dec 02 2026 Josep Bigorra <jjbigorra@gmail.com> - 0.9.24

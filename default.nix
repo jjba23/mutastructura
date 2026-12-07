@@ -37,7 +37,7 @@ let
 in
 stdenv.mkDerivation {
   pname = "mutastructura";
-  version = "0.9.25";
+  version = "0.9.26";
 
   src = ./.;
 
