@@ -1,4 +1,4 @@
-#+title: Changelog and News ????
+#+title: Changelog and News 📰
 #+author: Josep Bigorra
 #+email: jjbigorra@gmail.com
 #+options: toc:nil
