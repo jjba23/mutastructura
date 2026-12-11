@@ -1,11 +1,11 @@
 # mutastructura
 
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Josep Bigorra <jjbigorra@gmail.com>
+# Copyright ?? 2026 Josep Bigorra <jjbigorra@gmail.com>
 
 # Maintainer: Josep Bigorra <jjbigorra@gmail.com>
 pkgname=mutastructura
-pkgver=0.9.26
+pkgver=0.9.27
 pkgrel=1
 pkgdesc="Relational database schema migrations in Guile Scheme"
 arch=('any')
