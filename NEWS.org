@@ -20,6 +20,12 @@ This project adheres loosely to [[https://semver.org/spec/v2.0.0.html][Semantic 
 
 *[Released]*
 
+** v0.9.28 (2026-12-11)
+
+*** Changed
+
+- Restore the accented letters, em dashes and emoji the previous release re-encoded as question marks; maak 1.6.11 reads and writes a file as UTF-8, so the next release keeps them.
+
 ** v0.9.27 (2026-12-11)
 
 *** Changed
