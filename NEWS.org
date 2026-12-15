@@ -1,4 +1,4 @@
-#+title: Changelog and News 📰
+#+title: Changelog and News ????
 #+author: Josep Bigorra
 #+email: jjbigorra@gmail.com
 #+options: toc:nil
@@ -30,6 +30,12 @@ This project adheres loosely to [[https://semver.org/spec/v2.0.0.html][Semantic 
 - `channels.scm` pins Guix `5cea8de` and adds the `jointhefreeworld` channel, which is where `guile-dokgen` comes from. `maak test`, `maak repl` and `maak docs` run inside `guix time-machine`, because the manifest names a package that only that channel provides.
 
 *[Released]*
+
+** v0.10.0 (2026-12-15)
+
+*** Changed
+
+- Add lifecycle SQL hooks, configurable lock timeouts, baseline VERSION, offline migrate --sql output, JSON status/validate, and lint; fix planning so the legacy bootstrap ledger row no longer holds back every pending migration or appears as a missing or rollback-candidate row.
 
 ** v0.9.28 (2026-12-11)
 

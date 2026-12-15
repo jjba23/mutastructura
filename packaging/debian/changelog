@@ -1,3 +1,9 @@
+mutastructura (0.10.0-1) unstable; urgency=medium
+
+  * Add lifecycle SQL hooks, configurable lock timeouts, baseline VERSION, offline migrate --sql output, JSON status/validate, and lint; fix planning so the legacy bootstrap ledger row no longer holds back every pending migration or appears as a missing or rollback-candidate row.
+
+ -- Josep Bigorra <jjbigorra@gmail.com>  Tue, 15 Dec 2026 22:09:18 +0100
+
 mutastructura (0.9.28-1) unstable; urgency=medium
 
   * Restore the accented letters, em dashes and emoji the previous release re-encoded as question marks; maak 1.6.11 reads and writes a file as UTF-8, so the next release keeps them.

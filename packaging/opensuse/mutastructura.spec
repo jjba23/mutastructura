@@ -20,7 +20,7 @@
 %global debug_package %{nil}
 
 Name:           mutastructura
-Version:        0.9.28
+Version:        0.10.0
 Release:        0
 Summary:        Relational database schema migrations in Guile Scheme
 License:        MIT
@@ -104,6 +104,8 @@ cp -r resources/. "%{buildroot}%{_datadir}/mutastructura/resources/"
 %{_datadir}/mutastructura/resources
 
 %changelog
+* Tue Dec 15 2026 Josep Bigorra <jjbigorra@gmail.com> - 0.10.0
+- Add lifecycle SQL hooks, configurable lock timeouts, baseline VERSION, offline migrate --sql output, JSON status/validate, and lint; fix planning so the legacy bootstrap ledger row no longer holds back every pending migration or appears as a missing or rollback-candidate row.
 * Fri Dec 11 2026 Josep Bigorra <jjbigorra@gmail.com> - 0.9.28
 - Restore the accented letters, em dashes and emoji the previous release re-encoded as question marks; maak 1.6.11 reads and writes a file as UTF-8, so the next release keeps them.
 * Fri Dec 11 2026 Josep Bigorra <jjbigorra@gmail.com> - 0.9.27
