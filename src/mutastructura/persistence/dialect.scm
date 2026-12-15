@@ -64,6 +64,8 @@
             dialect-commit-statement
             dialect-rollback-statement
             dialect-lock-statements
+            dialect-try-lock-statement
+            dialect-busy-timeout-statement
             dialect-unlock-statements
             dialect-lock-name
             dialect-transactional-ddl?
@@ -158,7 +160,7 @@ apply the same migration and then colliding halfway through."
   "The name of the advisory lock that guards HISTORY-NAME."
   (format #f "mutastructura:~a" history-name))
 
-(define (dialect-lock-statements engine history-name)
+(define* (dialect-lock-statements engine history-name #:key (timeout #f))
   "Statements that take the migration lock, or '() when the transaction is one.
 
 SQLite gets no statement: its write lock comes with `BEGIN IMMEDIATE', so a
@@ -168,7 +170,11 @@ locks at all -- `pg_advisory_lock' there is a function that does not exist.  Wha
 keeps two concurrent runs apart there is its serializable isolation plus the
 ledger's own unique key on the migration name: the second transaction to write
 its ledger row is the one that fails, and it fails before anything else it did
-can be seen."
+can be seen.
+
+TIMEOUT, when given, is the number of seconds MySQL's `GET_LOCK' waits; the
+default is ten.  PostgreSQL's blocking lock takes no timeout argument, so a
+timeout there is taken with `dialect-try-lock-statement' instead."
   (cond
     ((postgres-engine? engine)
      (if (eq? (engine-id engine) 'cockroachdb)
@@ -179,12 +185,37 @@ can be seen."
          (list (format #f "SELECT pg_advisory_lock(~a)"
                        (lock-key (dialect-lock-name history-name))))))
     ((mysql-engine? engine)
-     ;; Ten seconds of patience, then a clear failure rather than an
+     ;; Ten seconds of patience by default, then a clear failure rather than an
      ;; indefinite wait in the middle of a deploy.
-     (list (format #f "SELECT GET_LOCK(~a, 10)"
+     (list (format #f "SELECT GET_LOCK(~a, ~a)"
                    (dialect-quote-string engine
-                                         (dialect-lock-name history-name)))))
+                                         (dialect-lock-name history-name))
+                   (or timeout 10))))
     (else '())))
+
+(define (dialect-try-lock-statement engine history-name)
+  "The statement that tries the advisory lock once without waiting.
+
+PostgreSQL has no timeout argument on `pg_advisory_lock', so a timed lock is a
+non-blocking `pg_try_advisory_lock' in a loop.  The cast makes the answer one
+row of one integer, which every driver reports the same way.  Other engines
+have their own timeout form -- MySQL passes seconds to `GET_LOCK', SQLite gets
+`dialect-busy-timeout-statement' -- and answer #f here."
+  (if (and (postgres-engine? engine)
+           (not (eq? (engine-id engine) 'cockroachdb)))
+      (format #f "SELECT (pg_try_advisory_lock(~a))::int AS locked"
+              (lock-key (dialect-lock-name history-name)))
+      #f))
+
+(define (dialect-busy-timeout-statement engine timeout)
+  "The statement that makes SQLite wait TIMEOUT seconds for its write lock, or #f.
+
+On SQLite the transaction is the lock, so the wait is not an advisory lock but
+the busy timeout of the connection: `BEGIN IMMEDIATE' then waits that long for
+another writer instead of failing at once."
+  (if (sqlite-engine? engine)
+      (format #f "PRAGMA busy_timeout = ~a" (* 1000 timeout))
+      #f))
 
 (define (dialect-unlock-statements engine history-name)
   "Statements that release the migration lock taken by `dialect-lock-statements'."

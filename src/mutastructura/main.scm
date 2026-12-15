@@ -51,7 +51,7 @@
 ;;   clean      drop everything the runner finds -- every table and view of the
 ;;              current schema, the ledger included.
 ;;
-;; And nine flags that reach further into a run:
+;; And flags that reach further into a run:
 ;;
 ;;   --placeholder key=value   substitute `${key}' in every migration read.
 ;;                             Repeat the flag, or put the pairs in one
@@ -78,6 +78,12 @@
 ;;
 ;;   --allow-irreversible      roll back a migration that says not to.
 ;;
+;;   --hooks DIR               read lifecycle SQL hooks from DIR, or from
+;;                             `<migrations>/hooks' when present.
+;;
+;;   --lock-timeout SECONDS    wait that long for the migration lock before
+;;                             failing, using each engine's own timeout form.
+;;
 ;; `clean' needs no migration directory; every other command needs one, and the
 ;; help text says which is which, and so does the message when one is missing.
 
@@ -93,6 +99,7 @@
   #:use-module (ice-9 string-fun)
   #:use-module (mutastructura mutastructura)
   #:use-module (mutastructura persistence runners)
+  #:use-module (mutastructura persistence dialect)
   #:use-module (mutastructura persistence util)
   #:export (main))
 
@@ -115,9 +122,14 @@
     (all (value #f))
     (allow-irreversible (value #f))
     (dry-run (value #f))
-    (verbose (value #f))))
+    (verbose (value #f))
+    (sql (value #f))
+    (format (value #t))
+    (force (value #f))
+    (hooks (value #t))
+    (lock-timeout (value #t))))
 
-(define commands '(migrate status validate rollback repair clean help))
+(define commands '(migrate status validate rollback repair clean baseline lint help))
 
 ;; Whether `--verbose' was asked for.  The runners report each statement at the
 ;; debug level and the one-line summary at the info level, so this is what
@@ -132,9 +144,16 @@ exit status of 1 -- rather than as a Guile backtrace with the message somewhere
 inside it.  A migration that failed, a connection that was refused and a URL
 that named another engine are all things a person reads and acts on, and none of
 them needs the evaluator's stack to go with it."
-  (log-banner)
   (catch #t
-         (lambda () (dispatch (getopt-long args option-spec)))
+         (lambda ()
+           (let* ((options (getopt-long args option-spec))
+                  (format-name (option-ref options 'format #f)))
+             ;; Reports for machines and scripts for a DBA must be the only thing
+             ;; on stdout: a banner would make the output unparseable.
+             (unless (or (option-ref options 'sql #f)
+                         (and format-name (string=? format-name "json")))
+               (log-banner))
+             (dispatch options)))
          report-error))
 
 (define (report-error key . args)
@@ -165,7 +184,14 @@ its own report is more truthful than a summary of ours."
          (steps (parse-steps (option-ref options 'steps #f)))
          (all? (and (option-ref options 'all #f) #t))
          (allow-irreversible? (and (option-ref options 'allow-irreversible #f) #t))
-         (dry-run? (and (option-ref options 'dry-run #f) #t)))
+         (dry-run? (and (option-ref options 'dry-run #f) #t))
+         (sql? (and (option-ref options 'sql #f) #t))
+         (force? (and (option-ref options 'force #f) #t))
+         (hooks-path (option-ref options 'hooks #f))
+         (lock-timeout (parse-lock-timeout
+                        (option-ref options 'lock-timeout #f)))
+         (lint? (eq? (parse-command (option-ref options 'command #f)) 'lint))
+         (format-name (option-ref options 'format #f)))
     (set! verbose? (and (option-ref options 'verbose #f) #t))
     ;; `help' needs neither a database nor a connection: it reads the bundled
     ;; text and nothing else.
@@ -173,10 +199,12 @@ its own report is more truthful than a summary of ours."
         (show-help resources)
         (let* ((engine (parse-engine (required-option options 'database
                                                       "--database")))
-               (connection (required-option options 'connection
-                                            "--connection"))
                (runner (runner-for-engine engine))
-               (spec (connection-spec-of connection engine)))
+               (connection (and (not (or sql? lint?))
+                                (required-option options 'connection
+                                                 "--connection")))
+               (spec (and connection
+                          (connection-spec-of connection engine))))
           (begin
             ;; A flag that belongs to another command is a typo worth naming:
             ;; silently ignoring it would migrate when the user meant to undo.
@@ -189,46 +217,88 @@ its own report is more truthful than a summary of ours."
               (raise-exception
                (make-exception-with-message
                 "rollback takes --to, not --target")))
+            (when (and sql? (not (eq? command 'migrate)))
+              (raise-exception
+               (make-exception-with-message
+                "--sql only applies to migrate")))
+            (when (and format-name (not (memq command '(status validate))))
+              (raise-exception
+               (make-exception-with-message
+                "--format only applies to status and validate")))
+            (when (and format-name (not (string=? format-name "json")))
+              (raise-exception
+               (make-exception-with-message
+                (format #f "unknown --format ~a: the only format is json"
+                        format-name))))
+            (when (and force? (not (eq? command 'baseline)))
+              (raise-exception
+               (make-exception-with-message
+                "--force only applies to baseline")))
+            (when (and hooks-path (not (memq command '(migrate clean))))
+              (raise-exception
+               (make-exception-with-message
+                "--hooks only applies to migrate and clean")))
+            (when (and lock-timeout (or sql? lint?))
+              (raise-exception
+               (make-exception-with-message
+                "--lock-timeout only applies to commands that open a database connection")))
             ;; `clean' never reads a migration directory; the rest always do,
             ;; and saying which option is missing beats a directory that is not
             ;; there being reported as a filesystem error.
-            (when (and (memq command '(migrate status validate rollback repair))
+            (when (and (memq command '(migrate status validate rollback repair
+                                       baseline lint))
                        (not migrations-path))
               (raise-exception
                (make-exception-with-message
                 (format #f "~a reads the migration files, so --migrations is required:~%   mutastructura ~a -m <directory> -c <connection> -d <engine>"
                         command command))))
-            (let* ((options* (run-options resources command dry-run?
-                                          placeholders))
-                   (session (open-session runner spec options*)))
-              ;; The session is closed however the run ends.  A connection left
-              ;; open is a lock left held, and on SQLite a file nothing else can
-              ;; write.
-              (dynamic-wind
-               (lambda () #t)
-               (lambda ()
-                 (case command
-                   ((migrate) (run-migrate runner session migrations-path engine
-                                           dry-run? target out-of-order? options*))
-                   ((status) (run-status runner session migrations-path engine
-                                         target out-of-order?))
-                   ((validate) (run-validate runner session migrations-path engine
-                                             target out-of-order?))
-                   ((rollback) (run-rollback runner session migrations-path engine
-                                             dry-run? to-version steps all?
-                                             allow-irreversible? options*))
-                   ((repair) (run-repair runner session migrations-path engine
-                                         dry-run?))
-                   ((clean) (run-clean runner session dry-run?))))
-               (lambda () ((runner-close! runner) session)))))))))
+            (cond
+              (sql?
+               (run-offline-sql runner engine migrations-path target
+                                placeholders
+                                (resolve-hooks-directory migrations-path
+                                                         hooks-path)))
+              (lint?
+               (run-lint engine migrations-path))
+              (else
+               (let* ((options* (run-options resources command dry-run?
+                                             placeholders lock-timeout))
+                      (hooks-dir (resolve-hooks-directory migrations-path
+                                                         hooks-path))
+                      (session (open-session runner spec options*)))
+                 ;; The session is closed however the run ends.  A connection
+                 ;; left open is a lock left held, and on SQLite a file nothing
+                 ;; else can write.
+                 (dynamic-wind
+                  (lambda () #t)
+                  (lambda ()
+                    (case command
+                      ((migrate) (run-migrate runner session migrations-path engine
+                                              dry-run? target out-of-order? options*
+                                              hooks-dir))
+                      ((status) (run-status runner session migrations-path engine
+                                            target out-of-order? format-name))
+                      ((validate) (run-validate runner session migrations-path engine
+                                                target out-of-order? format-name))
+                      ((rollback) (run-rollback runner session migrations-path engine
+                                                dry-run? to-version steps all?
+                                                allow-irreversible? options*))
+                      ((repair) (run-repair runner session migrations-path engine
+                                            dry-run?))
+                      ((baseline) (run-baseline runner session migrations-path
+                                                engine dry-run? target force?))
+                      ((clean) (run-clean runner session dry-run? options*
+                                         hooks-dir))))
+                  (lambda () ((runner-close! runner) session)))))))))))
 
-(define (run-options resources command dry-run? placeholders)
+(define (run-options resources command dry-run? placeholders lock-timeout)
   "What this run tells a runner, in the alist every runner reads.
 
 Two of these are about writing, and they are the reason `status' and `clean' can
 be pointed at a database that must not change: a session opened with
 `ensure-history? #f' does not create the ledger, and one opened with `dry-run?'
-does not run a statement."
+does not run a statement.  A requested `--lock-timeout' travels to the runner
+as `lock-timeout' seconds; when it is absent the engine's default stands."
   (append (list (cons 'log log-message)
                 (cons 'placeholders placeholders)
                 (cons 'verbose? verbose?)
@@ -237,6 +307,9 @@ does not run a statement."
                       (not (or dry-run?
                                (memq command
                                      '(status validate rollback repair clean))))))
+          (if lock-timeout
+              (list (cons 'lock-timeout lock-timeout))
+              '())
           (if resources
               (list (cons 'resources resources))
               '())))
@@ -259,6 +332,19 @@ does not run a statement."
             (raise-exception
              (make-exception-with-message
               (format #f "--steps wants a positive whole number, not ~s"
+                      text)))))))
+
+(define (parse-lock-timeout text)
+  "The non-negative whole number of seconds TEXT names, or #f when there is none."
+  (if (not text)
+      #f
+      (let ((n (string->number text)))
+        (if (and (exact-integer? n) (>= n 0))
+            n
+            (raise-exception
+             (make-exception-with-message
+              (format #f
+                      "--lock-timeout wants a non-negative whole number of seconds, not ~s"
                       text)))))))
 
 (define (parse-command text)
@@ -315,11 +401,51 @@ the engine's own connection string, which is what guile-dbi's
     session))
 
 ;;; ---------------------------------------------------------------------------
+;;; hooks
+;;; ---------------------------------------------------------------------------
+
+(define (resolve-hooks-directory migrations-path hooks-path)
+  "The directory hooks are read from, or #f when there is none.
+
+An explicit `--hooks DIR' must exist.  Without it, `<migrations>/hooks' is used
+when it exists; `clean' may have no migration directory at all, so it then has
+no hooks unless `--hooks' is given."
+  (cond
+    (hooks-path
+     (if (and (file-exists? hooks-path)
+              (eq? 'directory (stat:type (stat hooks-path))))
+         hooks-path
+         (raise-exception
+          (make-exception-with-message
+           (format #f "--hooks directory ~a does not exist or is not a directory"
+                   hooks-path)))))
+    (migrations-path
+     (let ((dir (format #f "~a/hooks" migrations-path)))
+       (and (file-exists? dir) dir)))
+    (else #f)))
+
+(define (hook-file hooks-dir hook-name)
+  "The path of HOOK-NAME's SQL file in HOOKS-DIR, or #f when there is none."
+  (and hooks-dir
+       (let ((path (format #f "~a/~a.sql" hooks-dir hook-name)))
+         (and (file-exists? path) path))))
+
+(define (run-hook runner session hooks-dir hook-name options)
+  "Run HOOK-NAME from HOOKS-DIR in SESSION, when its file exists.
+
+Hooks are applied through the same statement path as a migration -- so they get
+placeholders, logging and verification -- but they are never recorded in the
+ledger and never discovered by `scandir-for-migrations'."
+  (let ((path (hook-file hooks-dir hook-name)))
+    (when path
+      ((runner-apply! runner) session (migration-file path) options))))
+
+;;; ---------------------------------------------------------------------------
 ;;; migrate
 ;;; ---------------------------------------------------------------------------
 
 (define (run-migrate runner session migrations-path engine dry-run? target
-                    out-of-order? options)
+                    out-of-order? options hooks-dir)
   "Compare the migration directory with the ledger, and run what is pending."
   (let* ((history ((runner-history runner) session))
          (files (scandir-for-migrations migrations-path #:engine engine))
@@ -330,23 +456,38 @@ the engine's own connection string, which is what guile-dbi's
     (log-target target)
     (log-problems plan)
     (cond
-      ((null? applicable) (log-nothing-to-do))
+      ((null? applicable)
+       (let ((held-back (filter (lambda (entry)
+                                  (eq? (assq-ref entry 'state) 'superseded))
+                                plan)))
+         (if (null? held-back)
+             (log-nothing-to-do)
+             (log-held-back held-back))))
       (dry-run?
        (log-migrations-to-run applicable)
        (log-dry-run runner applicable engine options)
        (log-dry-run-complete))
       (else
        (log-migrations-to-run applicable)
-       (migrate! runner session applicable engine options)))))
+       (migrate! runner session applicable engine options hooks-dir)))))
 
-(define (migrate! runner session applicable engine options)
-  "Run APPLICABLE, recording each in the ledger as it goes."
+(define (migrate! runner session applicable engine options hooks-dir)
+  "Run APPLICABLE, recording each in the ledger as it goes.
+
+Lifecycle hooks run inside the same transaction and lock: `before-migrate' once,
+`before-each' and `after-each' around every migration, and `after-migrate' once
+before the commit.  A hook that fails aborts the run exactly as a failed
+migration does."
   ((runner-begin! runner) session)
   (catch #t
          (lambda ()
+           (run-hook runner session hooks-dir "before-migrate" options)
            (for-each (lambda (migration)
-                       (run-one runner session migration options))
+                       (run-hook runner session hooks-dir "before-each" options)
+                       (run-one runner session migration options)
+                       (run-hook runner session hooks-dir "after-each" options))
                      applicable)
+           (run-hook runner session hooks-dir "after-migrate" options)
            ((runner-commit! runner) session))
          (lambda (key . args)
            ((runner-rollback! runner) session)
@@ -358,7 +499,7 @@ the engine's own connection string, which is what guile-dbi's
            (if ((runner-transactional? runner) session)
                (format #t "!! the run was rolled back.~%")
                (format #t
-                       "!! ~a commits DDL as it runs, so what ran before the failure stands;~%   nothing after it was run, and the ledger records no success for it.~%"
+                       "!! ~a commits DDL as it runs, so what ran before the failure stands;~%   nothing after it was run, and only migrations that completed are recorded as successful.~%"
                        (engine-id engine)))
            (if (exception? key)
                (raise key)
@@ -390,22 +531,148 @@ the engine's own connection string, which is what guile-dbi's
     statements))
 
 ;;; ---------------------------------------------------------------------------
+;;; offline SQL
+;;; ---------------------------------------------------------------------------
+
+(define (run-offline-sql runner engine migrations-path target placeholders
+                         hooks-dir)
+  "Print the migrations as an executable SQL script, without a connection.
+
+Nothing here talks to a database: the statements come from the same
+`runner-statements' a dry run uses, placeholders substituted.  Lifecycle hooks
+that exist are printed around the selected migrations, in the order a real
+`migrate' runs them, so the script is the run as `migrate' would do it.  The
+output is plain SQL and comments only, so a DBA can review or run it elsewhere."
+  (let* ((files (scandir-for-migrations migrations-path #:engine engine))
+         (selected (filter (lambda (file)
+                             (and (not (eq? (migration-kind file) 'undo))
+                                  (or (not target)
+                                      (within-target? file target))))
+                           files))
+         (options (list (cons 'engine engine)
+                        (cons 'placeholders placeholders)))
+         (emit (lambda (label file)
+                 (let ((statements ((runner-statements runner) file options)))
+                   (format #t "~%-- ~a: ~a~%" label (migration-name file))
+                   (for-each (lambda (statement)
+                               (format #t "~a;~%"
+                                       (trim-whitespace
+                                        (or (assq-ref statement 'sql) ""))))
+                             statements)))))
+    (format #t "-- mutastructura: offline SQL for ~a~%" (engine-id engine))
+    (format #t "-- Generated without a database connection; not validated against a live server.~%")
+    (unless (null? selected)
+      (let ((before (hook-file hooks-dir "before-migrate"))
+            (before-each (hook-file hooks-dir "before-each"))
+            (after-each (hook-file hooks-dir "after-each"))
+            (after (hook-file hooks-dir "after-migrate")))
+        (when before (emit "hook" (migration-file before)))
+        (for-each (lambda (file)
+                    (when before-each
+                      (emit "hook" (migration-file before-each)))
+                    (emit "migration" file)
+                    (when after-each
+                      (emit "hook" (migration-file after-each))))
+                  selected)
+        (when after (emit "hook" (migration-file after)))))
+    (format #t "~%-- ")
+    (if (dialect-transactional-ddl? engine)
+        (format #t "~a can wrap this script in a transaction: wrap it in BEGIN; ... COMMIT; if you need to.~%"
+                (engine-id engine))
+        (format #t "~a commits DDL as it runs, so a failed statement cannot be rolled back.~%"
+                (engine-id engine)))))
+
+;;; ---------------------------------------------------------------------------
+;;; baseline
+;;; ---------------------------------------------------------------------------
+
+(define (run-baseline runner session migrations-path engine dry-run? target force?)
+  "Record the migrations at or below TARGET as applied without running them.
+
+This is for adopting a database that already has the schema: the ledger learns
+what state the schema is in, and the message says plainly that the schema was
+not verified against the files."
+  (let* ((history ((runner-history runner) session))
+         (files (scandir-for-migrations migrations-path #:engine engine))
+         (selected (plan-baseline files history #:target target #:force? force?)))
+    (format #t "~%---------------------------------------------------------~%")
+    (if dry-run?
+        (format #t "DRY RUN: nothing will be recorded.~%~%")
+        (format #t "BASELINING (recording state, NOT running SQL):~%~%"))
+    (for-each (lambda (file)
+                (format #t "  ~a (~a)~%"
+                        (migration-name file)
+                        (migration-kind file)))
+              selected)
+    (unless dry-run?
+      ((runner-begin! runner) session)
+      (catch #t
+             (lambda ()
+               (for-each
+                (lambda (file)
+                  ((runner-record! runner) session
+                   (list (cons 'name (migration-name file))
+                         (cons 'checksum (file-sha256 (migration-path file)))
+                         (cons 'description (migration-description file))
+                         (cons 'kind (migration-kind file))
+                         (cons 'execution-time 0)
+                         (cons 'success #t))))
+                selected)
+               ((runner-commit! runner) session))
+             (lambda (key . args)
+               ((runner-rollback! runner) session)
+               (if (exception? key)
+                   (raise key)
+                   (apply throw key args)))))
+    (format #t "~%---------------------------------------------------------~%")
+    (format #t "~a ~a~%"
+            (if dry-run? "WOULD BASELINE" "BASELINED")
+            (length selected))
+    (unless dry-run?
+      (format #t "BASELINE RECORDS STATE ONLY: it does not verify that the schema matches these files.~%"))))
+
+;;; ---------------------------------------------------------------------------
+;;; lint
+;;; ---------------------------------------------------------------------------
+
+(define (run-lint engine migrations-path)
+  "Report the findings in the migration directory, or say it is healthy."
+  (let* ((files (scandir-for-migrations migrations-path #:engine engine))
+         (findings (lint-findings files)))
+    (format #t "~%---------------------------------------------------------~%")
+    (if (null? findings)
+        (format #t "LINT PASSED: nothing in the migration directory needs attention.~%")
+        (begin
+          (format #t "LINT FINDINGS:~%~%")
+          (for-each (lambda (finding)
+                      (format #t "  ~a~%" (assq-ref finding 'message)))
+                    findings)
+          (raise-exception
+           (make-exception-with-message
+            (format #f "lint found ~a problem~a"
+                    (length findings)
+                    (if (= 1 (length findings)) "" "s"))))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; status
 ;;; ---------------------------------------------------------------------------
 
 (define (run-status runner session migrations-path engine target
-                    out-of-order?)
+                    out-of-order? format-name)
   "Report the plan: every migration's state, and what it found wrong."
   (let* ((history ((runner-history runner) session))
          (files (scandir-for-migrations migrations-path #:engine engine))
          (plan (plan-migrations files history #:target target
                                 #:out-of-order? out-of-order?)))
-    (log-history history)
-    (log-target target)
-    (log-status plan)
-    (log-problems plan)
-    (unless (pair? (plan-problems plan))
-      (format #t "~%NO PROBLEMS FOUND: nothing in the plan contradicts the ledger.~%"))))
+    (if (and format-name (string=? format-name "json"))
+        (begin (display (plan->json plan)) (newline))
+        (begin
+          (log-history history)
+          (log-target target)
+          (log-status plan)
+          (log-problems plan)
+          (unless (pair? (plan-problems plan))
+            (format #t "~%NO PROBLEMS FOUND: nothing in the plan contradicts the ledger.~%"))))))
 
 (define (log-status plan)
   "Report each migration's state, and what the plan adds up to."
@@ -451,7 +718,8 @@ ledger has never seen."
 ;;; validate
 ;;; ---------------------------------------------------------------------------
 
-(define (run-validate runner session migrations-path engine target out-of-order?)
+(define (run-validate runner session migrations-path engine target
+                      out-of-order? format-name)
   "Refuse when the ledger and the migration files disagree.
 
 This is `status' with an exit status: the same plan, the same report, and an
@@ -463,13 +731,18 @@ and believe the answer."
          (plan (plan-migrations files history #:target target
                                 #:out-of-order? out-of-order?
                                 #:validate? #t))
-         (problems (plan-problems plan)))
-    (log-history history)
-    (log-target target)
-    (log-status plan)
-    (log-problems plan)
+         (problems (plan-problems plan))
+         (json? (and format-name (string=? format-name "json"))))
+    (if json?
+        (begin (display (plan->json plan)) (newline))
+        (begin
+          (log-history history)
+          (log-target target)
+          (log-status plan)
+          (log-problems plan)))
     (if (null? problems)
-        (format #t "~%VALIDATION PASSED: the ledger and the migration files agree.~%")
+        (unless json?
+          (format #t "~%VALIDATION PASSED: the ledger and the migration files agree.~%"))
         (raise-exception
          (make-exception-with-message
           (format #f "validation failed: ~a migration~a ~a attention"
@@ -652,12 +925,13 @@ deliberate acts, which is why `--dry-run' names them and writes nothing."
 ;;; clean
 ;;; ---------------------------------------------------------------------------
 
-(define (run-clean runner session dry-run?)
+(define (run-clean runner session dry-run? options hooks-dir)
   "Drop what the runner finds, or -- with --dry-run -- name what it would drop.
 
 Nothing is decided here: which objects there are, and what dropping one takes,
 is the runner's business.  What this adds is the two lines that say what
-happened, and the promise that a dry run reaches no further than a report."
+happened, and the promise that a dry run reaches no further than a report.
+`after-clean' runs after the drops, unless this is a dry run."
   (format #t "~%---------------------------------------------------------~%")
   (if dry-run?
       (format #t "DRY RUN: nothing will be dropped.~%~%")
@@ -669,6 +943,7 @@ happened, and the promise that a dry run reaches no further than a report."
             count
             (if (= count 1) "" "s"))
     (unless dry-run?
+      (run-hook runner session hooks-dir "after-clean" options)
       (format #t "THE DATABASE IS CLEAN~%"))))
 
 ;;; ---------------------------------------------------------------------------
@@ -759,6 +1034,22 @@ real run would send."
 (define (log-nothing-to-do)
   (format #t "~%---------------------------------------------------------~%")
   (format #t "NOTHING TO DO!~%"))
+
+(define (log-held-back entries)
+  "Report the pending migrations held back because they are out of order.
+
+A held-back migration is a decision for the operator, not an empty run: saying
+`NOTHING TO DO!' here was how a missed migration went unnoticed."
+  (format #t "~%---------------------------------------------------------~%")
+  (format #t "HELD BACK: ~a pending migration~a ~a older than the newest applied migration:~%~%"
+          (length entries)
+          (if (= 1 (length entries)) "" "s")
+          (if (= 1 (length entries)) "is" "are"))
+  (for-each (lambda (entry)
+              (format #t "  ~a~%" (migration-name entry)))
+            entries)
+  (format #t "~%Run again with --out-of-order to apply ~a.~%"
+          (if (= 1 (length entries)) "it" "them")))
 
 (define (log-dry-run-complete)
   (format #t "~%---------------------------------------------------------~%")

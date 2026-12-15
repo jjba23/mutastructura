@@ -11,7 +11,18 @@ This project adheres loosely to [[https://semver.org/spec/v2.0.0.html][Semantic 
 
 *** Added
 
+- `baseline VERSION` records every versioned migration at or below VERSION as applied without running SQL, for adopting a database that already has the schema. It refuses a non-empty ledger without `--force`, supports `--dry-run`, and says plainly that it records state and does not verify the schema.
+- `migrate --sql` prints the migrations as an executable SQL script on stdout, with placeholders substituted and `--target` honoured, without opening a connection. The banner and human report are suppressed, and the script says whether the engine can wrap it in a transaction.
+- `status --format json` and `validate --format json` print the plan as one JSON document with `migrations`, `summary` and `problems`, without the banner or human report.
+- Lifecycle SQL hooks: `before-migrate.sql`, `before-each.sql`, `after-each.sql`, `after-migrate.sql` and `after-clean.sql` in `<migrations>/hooks` or `--hooks DIR`. Hooks receive placeholders, are never recorded in the ledger or seen by discovery, and a failure aborts the run. `migrate --sql` prints them around the migrations too.
+- `--lock-timeout SECONDS` bounds the wait for the migration lock: PostgreSQL polls `pg_try_advisory_lock`, MySQL passes the seconds to `GET_LOCK`, and SQLite sets its busy timeout before the ledger is touched. A run that cannot get the lock within the timeout exits 1.
+- `lint` checks the migration directory without a database: duplicate versions, undo scripts with no migration, and migrations marked irreversible that still carry an undo script. It exits 1 when it finds something.
 - `maak diagrams` renders every mermaid source under `resources/diagrams` to the SVG beside it. `resources/diagrams/plan-and-apply.svg` is the first one: the plan the README describes, drawn. The same diagram sits in the `;;; Commentary:` block of `(mutastructura mutastructura)`, so `maak docs` draws it into the API reference too.
+
+*** Fixed
+
+- `newest-applied-version` now considers only ledger rows that name a migration. Older versions recorded the bootstrap `mutastructura-init.sql` row, whose name sorted above every dated one, so every pending migration was held back as superseded and a plain `migrate` said `NOTHING TO DO!`. The bootstrap row is also no longer reported as a missing file or treated as a rollback candidate.
+- `migrate` no longer prints `NOTHING TO DO!` when a pending migration was held back as superseded: it reports the held-back migration and names `--out-of-order`.
 
 *** Modified
 

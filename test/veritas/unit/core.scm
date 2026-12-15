@@ -28,6 +28,7 @@
   #:use-module (srfi srfi-1)
   #:use-module (ice-9 exceptions)
   #:use-module (ice-9 format)
+  #:use-module (json)
   #:use-module (mutastructura mutastructura)
   #:export (spec))
 
@@ -563,7 +564,23 @@
                                                         "c"))))
                              #:name "the newest versioned migration")
                (assert-equal #:expect #f #:got (newest-applied-version '())
-                             #:name "and an empty ledger has none"))))
+                             #:name "and an empty ledger has none"))
+         (test "a ledger row that is not a migration is not a version"
+               #:shuffle? #f
+               ;; Older versions recorded the bootstrap `mutastructura-init.sql'
+               ;; row as if it were a migration, and its name sorts above every
+               ;; dated one.  It must not decide what is out of order.
+               (assert-equal
+                #:expect "2026-03-31_20:24:00_init"
+                #:got (newest-applied-version
+                       (list (entry "mutastructura-init.sql" "boot")
+                             (entry "2026-03-31_20:24:00_init.sql" "b")))
+                #:name "the bootstrap row is ignored")
+               (assert-equal
+                #:expect (numeric-version-key "1.9")
+                #:got (newest-applied-version
+                       (list (entry "V1.9__nine.sql" "a")))
+                #:name "and a Flyway version compares by its numeric order key"))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Planning
@@ -684,6 +701,39 @@
                                                      #:out-of-order? #t))
                                                'action)
                                #:name "unless out-of-order runs are allowed")))
+         (test "a migration named outside the dated conventions is still a migration"
+               #:shuffle? #f
+               ;; `migrate' accepts any `.sql' name, so excluding ledger rows
+               ;; by naming convention made a vanished custom-named file look
+               ;; like it had never been applied.
+               (let* ((history (list (entry "create_users.sql" "abc")))
+                      (orphans (history-orphans '() history)))
+                 (assert-length #:expect 1 #:got orphans
+                                #:name "it is reported as an orphan")
+                 (assert-equal #:expect "create_users.sql"
+                               #:got (history-entry-name (car orphans))
+                               #:name "under its own name")))
+         (test "the bootstrap ledger row does not supersede what is newer"
+               #:shuffle? #f
+               ;; A ledger that still holds `mutastructura-init.sql' from an
+               ;; older version used to make every pending migration look
+               ;; superseded, because `m' sorts above every digit.
+               (let* ((files (list (migration-file init-file)))
+                      (history (list (entry "mutastructura-init.sql" "boot")
+                                     (entry "2026-02-01_10:00:00_old.sql" "a")))
+                      (plan (plan-migrations files history)))
+                 (assert-equal #:expect 'pending
+                               #:got (assq-ref (car plan) 'state)
+                               #:name "the newer file is pending")
+                 (assert-length #:expect 1 #:got (plan-applicable plan)
+                                #:name "and it would run")
+                 (assert-empty
+                  #:got (filter (lambda (entry)
+                                  (equal? (migration-name entry)
+                                          "mutastructura-init.sql"))
+                                plan)
+                  #:name "and the bootstrap row is not a missing file")))
+
          (test "repair names the recorded failures and the changed files"
                #:shuffle? #f
                ;; What repair acts on, and only that: a healthy applied
@@ -887,6 +937,118 @@
                                               (list "--all" "cannot be combined"))
                              #:name "the alternatives are named"))))
 
+;;; ---------------------------------------------------------------------------
+;;; Baselines and machine-readable status
+;;; ---------------------------------------------------------------------------
+
+(define baseline-files
+  (list (migration-file "/m/2026-01-01_a.sql")
+        (migration-file "/m/2026-01-02_b.sql")
+        (migration-file "/m/2026-01-02_b.undo.sql")
+        (migration-file "/m/2026-01-03_c.repeatable.sql")))
+
+(define baseline-suite
+  (suite "baseline and JSON status"
+         #:concurrent? #f
+         (test "baseline selects versioned files at or below the version"
+               #:shuffle? #f
+               (let ((selected (plan-baseline baseline-files '()
+                                              #:target "2026-01-02")))
+                 (assert-equal #:expect '("2026-01-01_a.sql" "2026-01-02_b.sql")
+                               #:got (map migration-name selected)
+                               #:name "undo scripts and repeatables are left out")))
+         (test "baseline refuses a ledger that is not empty unless forced"
+               #:shuffle? #f
+               (let ((history (list (entry "2026-01-01_a.sql" "a"))))
+                 (assert-equal
+                  #:expect #t
+                  #:got (mentions? (error-message
+                                    (lambda ()
+                                      (plan-baseline baseline-files history
+                                                     #:target "2026-01-02")))
+                                   (list "--force" "already"))
+                  #:name "the refusal names the flag that overrides it")
+                 (assert-length
+                  #:expect 2
+                  #:got (plan-baseline baseline-files history
+                                       #:target "2026-01-02"
+                                       #:force? #t)
+                  #:name "and --force selects the rows anyway")))
+         (test "baseline needs a version that matches something"
+               #:shuffle? #f
+               (assert-equal #:expect #t
+                             #:got (mentions? (error-message
+                                               (lambda ()
+                                                 (plan-baseline baseline-files '())))
+                                              (list "needs a version" "VERSION"))
+                             #:name "a baseline with no version is refused")
+               (assert-equal #:expect #t
+                             #:got (mentions? (error-message
+                                               (lambda ()
+                                                 (plan-baseline baseline-files '()
+                                                                #:target "1999-01-01")))
+                                              (list "1999-01-01"))
+                             #:name "and a version matching nothing is refused"))
+         (test "a plan becomes JSON with the fields CI needs"
+               #:shuffle? #f
+               (let* ((file (migration-file init-file))
+                      (plan (plan-migrations (list file) '()))
+                      (decoded (json->scm (open-input-string (plan->json plan))))
+                      (migrations (cdr (assoc "migrations" decoded)))
+                      (first (vector-ref migrations 0))
+                      (summary (cdr (assoc "summary" decoded))))
+                 (assert-length #:expect 1 #:got migrations
+                                #:name "one entry per migration")
+                 (assert-equal #:expect "2026-03-31_20:24:00_init.sql"
+                               #:got (cdr (assoc "name" first))
+                               #:name "with its name")
+                 (assert-equal #:expect "pending"
+                               #:got (cdr (assoc "state" first))
+                               #:name "its state")
+                 (assert-equal #:expect 1
+                               #:got (cdr (assoc "pending" summary))
+                               #:name "and a summary a script can read")))
+         (test "lint finds duplicate versions and orphan undo scripts"
+               #:shuffle? #f
+               (let* ((duplicates (lint-findings
+                                   (list (migration-file "/m/V1.2__a.sql")
+                                         (migration-file "/m/V1.2__b.sql"))))
+                      (orphan-undo (lint-findings
+                                    (list (migration-file "/m/2026-01-02_b.undo.sql"))))
+                      (clean (lint-findings
+                              (list (migration-file "/m/2026-01-01_a.sql")
+                                    (migration-file "/m/2026-01-01_a.undo.sql")
+                                    (migration-file "/m/2026-01-02_v.repeatable.sql"))
+                              #:read-file no-directive)))
+                 (assert-length #:expect 1 #:got duplicates
+                                #:name "two files with the same version")
+                 (assert-equal #:expect 'duplicate-version
+                               #:got (assq-ref (car duplicates) 'check)
+                               #:name "are reported as a duplicate")
+                 (assert-length #:expect 1 #:got orphan-undo
+                                #:name "an undo script with no migration is reported")
+                 (assert-equal #:expect 'undo-without-migration
+                               #:got (assq-ref (car orphan-undo) 'check)
+                               #:name "as an orphan undo")
+                 (assert-length #:expect 0 #:got clean
+                                #:name "and a healthy directory has no findings")))
+         (test "lint reports an irreversible migration that has an undo script"
+               #:shuffle? #f
+               (let* ((files (list (migration-file "/m/2026-01-01_a.sql")
+                                   (migration-file "/m/2026-01-01_a.undo.sql")))
+                      (findings (lint-findings
+                                 files
+                                 #:read-file
+                                 (lambda (path)
+                                   (if (string-contains path ".undo")
+                                       ""
+                                       "-- mutastructura: irreversible\n")))))
+                 (assert-length #:expect 1 #:got findings
+                                #:name "the contradiction is a finding")
+                 (assert-equal #:expect 'irreversible-with-undo
+                               #:got (assq-ref (car findings) 'check)
+                               #:name "named for what is wrong")))))
+
 (define (spec)
   (veritas-run #:concurrent? #f
                #:shuffle? #f
@@ -896,4 +1058,5 @@
                placeholder-suite
                ledger-suite
                planning-suite
-               rollback-suite))
+               rollback-suite
+               baseline-suite))

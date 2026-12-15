@@ -112,9 +112,9 @@ purpose.
 :CUSTOM_ID: features-virtutes
 :END:
 
-- *Six focused commands* (plus ~help~): ~migrate~, ~status~, ~validate~,
-  ~rollback~, ~repair~ and ~clean~. Each is the same plan read in a different
-  way.
+- *Eight focused commands* (plus ~help~): ~migrate~, ~status~, ~validate~,
+  ~rollback~, ~repair~, ~clean~, ~baseline~ and ~lint~. Each is the same plan
+  read in a different way.
 - *Native DBI support* for ~sqlite3~, ~postgresql~ and ~mysql~, with aliases for
   the databases that speak those protocols: ~--database mariadb~ is MySQL,
   ~--database crdb~ is CockroachDB through the PostgreSQL driver, and
@@ -130,6 +130,17 @@ purpose.
   themselves irreversible in a comment.
 - *~repair~ as a deliberate act.* Forget a recorded failure so the migration is
   retried, or realign a checksum after accepting an edited file.
+- *~baseline~* records existing migrations as applied without running SQL, and
+  *~lint~* checks the directory without a database.
+- *~migrate --sql~* renders an executable script without a connection, and
+  *~status --format json~* prints the plan as JSON for CI.
+- *Lifecycle hooks* -- SQL files named ~before-migrate~, ~after-migrate~,
+  ~before-each~, ~after-each~ and ~after-clean~ in ~<migrations>/hooks~ (or
+  ~--hooks DIR~). They get placeholders, stay out of the ledger, and a failure
+  aborts the run.
+- *~--lock-timeout SECONDS~* makes a waiting migration lock fail with a clear
+  message instead of hanging: ~pg_try_advisory_lock~ in a loop on PostgreSQL,
+  ~GET_LOCK~'s timeout on MySQL, and SQLite's busy timeout.
 - *~--target~ and ~--out-of-order~* for controlled forward runs, like Flyway's
   ~target~ and ~outOfOrder~.
 - *Transactional runs* where the engine can undo DDL. On MySQL, which commits DDL
@@ -406,6 +417,8 @@ selects the view. With no word at all, ~migrate~ runs.
 | ~rollback~ | Undo applied migrations, newest first, using ~*.undo.sql~ scripts |
 | ~repair~   | Forget recorded failures and realign changed checksums            |
 | ~clean~    | Drop every object the catalogue reports, the ledger included      |
+| ~baseline~ | Record migrations at or below VERSION as applied; run no SQL      |
+| ~lint~     | Check the migration directory without a database connection       |
 | ~help~     | Print the bundled help text (~--help~ / ~-h~)                     |
 
 ** ~migrate~
@@ -422,13 +435,64 @@ for the failed migration.
 mutastructura migrate -m ./migrations -c ./app.db -d sqlite3
 mutastructura migrate -m ./migrations -c "$DATABASE_URL" -d postgresql --target 2026-04-01
 mutastructura migrate -m ./migrations -c ./app.db -d sqlite3 --out-of-order
+mutastructura migrate -m ./migrations -d postgresql --sql --placeholder schema=app
 #+end_src
 
 - ~--target VERSION~ stops at a version; anything above it is reported as
   ~beyond-target~. A date is a prefix, so ~--target 2026-04-01~ covers that day.
 - ~--out-of-order~ allows a pending migration older than the newest applied one.
-  Without it such a migration is ~superseded~ and held back.
+  Without it such a migration is ~superseded~ and held back; ~migrate~ reports
+  it and names ~--out-of-order~ instead of saying there is nothing to do.
 - ~--dry-run~ prints the plan and every statement, and changes nothing.
+- ~--sql~ prints the migrations as an executable SQL script on stdout -- with
+  placeholders substituted, ~--target~ honoured, and lifecycle hooks printed
+  around them -- and opens no connection. The banner and report are suppressed,
+  and a footer says whether the engine can wrap the script in a transaction. The
+  script was not validated against a live server.
+- ~--hooks DIR~ reads lifecycle hooks from somewhere other than
+  ~<migrations>/hooks~. Hooks are run inside the migration transaction and lock,
+  receive the same placeholders, are never recorded in the ledger, and a failure
+  aborts the run like a failed migration.
+- ~--lock-timeout SECONDS~ bounds the wait for the migration lock. On PostgreSQL
+  the advisory lock is tried with ~pg_try_advisory_lock~ until the deadline, on
+  MySQL the seconds go to ~GET_LOCK~, and on SQLite they become the busy
+  timeout. Without it, MySQL waits ten seconds and PostgreSQL waits as long as
+  it takes.
+
+** Lifecycle hooks
+:PROPERTIES:
+:CUSTOM_ID: hooks
+:END:
+
+Hooks are optional SQL files in a ~hooks/~ directory beside the migrations, or
+in the directory given with ~--hooks DIR~. A hook is not a migration: it is not
+recorded in the ledger, ~status~ and ~lint~ ignore it, and it runs on every
+~migrate~ (when pending migrations run) or ~clean~.
+
+| Hook                   | Runs when                                                   |
+|------------------------+-------------------------------------------------------------|
+| ~before-migrate.sql~   | Once, after the lock is taken and before any migration      |
+| ~before-each.sql~      | Before each pending migration                               |
+| ~after-each.sql~       | After each pending migration                                |
+| ~after-migrate.sql~    | Once, after the last migration and before the commit        |
+| ~after-clean.sql~      | Once, after ~clean~ has dropped the schema (unless ~--dry-run~) |
+
+Hooks receive ~${key}~ placeholders like migrations. Migration hooks run inside
+the migration transaction and lock; a failure rolls back a transactional run
+and exits 1. ~after-clean~ is skipped by ~--dry-run~ and runs after the drops
+without a transaction or lock. Because ~clean~ normally takes no migration
+directory, its ~<migrations>/hooks~ default applies only when ~-m~ is also
+given; use ~--hooks DIR~ to give ~after-clean.sql~ without one. ~migrate --sql~
+prints any hooks around the selected migrations.
+
+#+begin_src shell
+mkdir -p ./migrations/hooks
+# ./migrations/hooks/after-migrate.sql
+GRANT SELECT ON ALL TABLES IN SCHEMA app TO reporting;
+mutastructura migrate -m ./migrations -c "$DATABASE_URL" -d postgresql
+# hooks elsewhere:
+mutastructura migrate -m ./migrations -c "$DATABASE_URL" -d postgresql --hooks ./sql-hooks
+#+end_src
 
 ** ~status~
 :PROPERTIES:
@@ -442,7 +506,13 @@ if it is missing -- so it is safe against production.
 
 #+begin_src shell
 mutastructura status -m ./migrations -c ./app.db -d sqlite3
+mutastructura status --format json -m ./migrations -c ./app.db -d sqlite3
 #+end_src
+
+~--format json~ prints one JSON document on stdout, with the banner and human
+report suppressed. It carries ~migrations~ (each with ~name~, ~version~, ~kind~,
+~state~, ~checksum~, ~applied_on~, ~execution_time~ and ~success~), ~summary~
+(the total and a count per state) and ~problems~ (what ~validate~ would refuse).
 
 ** ~validate~
 :PROPERTIES:
@@ -455,6 +525,44 @@ or a ledger entry's file has gone.
 
 #+begin_src shell
 mutastructura validate -m ./migrations -c "$DATABASE_URL" -d postgresql
+mutastructura validate --format json -m ./migrations -c ./app.db -d sqlite3
+#+end_src
+
+~validate~ also accepts ~--format json~: it prints the same JSON document and
+still exits 1 when there are problems.
+
+** ~baseline~
+:PROPERTIES:
+:CUSTOM_ID: baseline
+:END:
+
+Records every versioned migration at or below VERSION as applied, with its real
+checksum and the current timestamp, without running any SQL. Use it when
+pointing the tool at a database that already has the schema, so the schema is
+not replayed on top of itself.
+
+#+begin_src shell
+mutastructura baseline -m ./migrations -c ./app.db -d sqlite3 2026-04-01
+mutastructura baseline --dry-run -m ./migrations -c ./app.db -d sqlite3 2026-04-01
+#+end_src
+
+- It refuses a ledger that already has entries unless ~--force~ is given.
+- ~--dry-run~ names the rows and writes nothing.
+- It records state only and does not verify that the schema matches the files;
+  the output says so. Repeatables and undo scripts are not baselined.
+
+** ~lint~
+:PROPERTIES:
+:CUSTOM_ID: lint
+:END:
+
+Checks the migration directory without opening a connection: duplicate versions,
+an undo script with no migration of that version, and a migration marked
+irreversible that still carries an undo script. It exits 1 when it finds
+something.
+
+#+begin_src shell
+mutastructura lint -m ./migrations -d sqlite3
 #+end_src
 
 ** ~rollback~
@@ -672,8 +780,8 @@ the defaults are the safe ones.
 | Option                 | Applies to                       | Meaning                                                                  |
 |------------------------+----------------------------------+--------------------------------------------------------------------------|
 | ~-d~, ~--database~     | all                              | Engine id or alias: ~sqlite3~, ~postgresql~, ~cockroachdb~, ~mysql~, ... |
-| ~-c~, ~--connection~   | all                              | URL or the driver's own connection string                                |
-| ~-m~, ~--migrations~   | all except ~clean~               | Migration directory                                                      |
+| ~-c~, ~--connection~   | all except ~migrate --sql~, ~lint~ | URL or the driver's own connection string                              |
+| ~-m~, ~--migrations~   | all except ~clean~               | Migration directory (~clean~ only uses it to find hooks)                 |
 | ~-r~, ~--resources~    | all                              | Bundled resources directory (help text, ledger definitions)              |
 | ~--placeholder~        | all                              | ~key=value~ substitution, repeatable or comma-separated                  |
 | ~--target~             | migrate, status, validate        | Stop at a version                                                        |
@@ -682,7 +790,12 @@ the defaults are the safe ones.
 | ~--steps~              | rollback                         | Undo the N newest applied migrations                                     |
 | ~--all~                | rollback                         | Undo as far back as undo scripts allow                                   |
 | ~--allow-irreversible~ | rollback                         | Override the irreversible directive                                      |
-| ~--dry-run~            | migrate, rollback, repair, clean | Report statements, drops, repairs or undo statements; change nothing     |
+| ~--sql~                | migrate                          | Print an executable SQL script; no connection, no banner                 |
+| ~--format json~        | status, validate                 | Print the plan as one JSON document; no banner                           |
+| ~--force~              | baseline                         | Record rows even when the ledger already has entries                     |
+| ~--hooks DIR~          | migrate, clean                   | Read lifecycle hooks from DIR instead of ~<migrations>/hooks~             |
+| ~--lock-timeout SEC~   | commands that open a session     | Bound the wait for the migration lock; 0 tries once                       |
+| ~--dry-run~            | migrate, rollback, repair, clean, baseline | Report statements, drops, repairs, undo statements or baseline rows; change nothing |
 | ~-v~, ~--verbose~      | all                              | Show each statement in full, not just its first line                     |
 | ~-h~, ~--help~         | --                               | Show help and exit                                                       |
 
@@ -976,10 +1089,9 @@ approach to package management.
 See [[file:ROADMAP.org][ROADMAP.org]] for a full comparison with Alembic, Django,
 Flyway, Liquibase and yoyo, and for the prioritised plan. The short version:
 
-- *Next:* ~baseline~ / ~stamp~ for adopting an existing database, and offline
-  SQL output (~migrate --sql~) for review and DBA handoff.
-- *Then:* lifecycle hooks, configurable lock timeouts, per-migration
-  transaction control, machine-readable status and a configuration file.
+- *Next:* per-migration transaction control (~-- mutastructura:
+  no-transaction~) and a configuration file so ~-m~, ~-d~, ~-c~ and ~-r~ are
+  not repeated.
 - *Later:* migration dependencies, squashing and multi-schema targets.
 - *Deliberately not:* model autogeneration, branch/merge revision graphs, and
   live-schema drift detection. Mutastructura is SQL-first; those belong to

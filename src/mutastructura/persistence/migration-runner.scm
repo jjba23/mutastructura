@@ -433,7 +433,10 @@ compare against."
 The transaction is opened first on purpose.  On PostgreSQL a refused statement
 is only visible from inside a transaction (see `dialect-verification-query'),
 and the lock is taken there so that a lock statement the server refused aborts
-the transaction instead of passing for a lock that was taken."
+the transaction instead of passing for a lock that was taken.  On SQLite a
+requested `--lock-timeout' was set as the connection's busy timeout when the
+session opened, before the ledger was touched, so the wait covers `BEGIN
+IMMEDIATE' and the ledger setup alike."
   (let ((engine (sql-session-engine session))
         (db (sql-session-db session)))
     (when (dialect-transactional-ddl? engine)
@@ -443,21 +446,62 @@ the transaction instead of passing for a lock that was taken."
     (sql-take-lock! session)
     (set-sql-session-locked?! session #t)))
 
+(define (seconds-since started)
+  "Seconds elapsed since STARTED, a `gettimeofday' pair."
+  (let ((now (gettimeofday)))
+    (+ (- (car now) (car started))
+       (/ (- (cdr now) (cdr started)) 1000000.0))))
+
+(define (lock-timeout-message table timeout)
+  "Why the migration lock for TABLE could not be taken.
+
+A requested TIMEOUT is named in seconds; without one, the message states
+MySQL's fixed ten-second wait."
+  (if timeout
+      (format #f "could not take the migration lock ~a: another run is holding it (waited ~a second~a)"
+              (dialect-lock-name table) timeout
+              (if (= timeout 1) "" "s"))
+      (format #f "could not take the migration lock ~a: another run is holding it (MySQL waits ten seconds and then answers 0)"
+              (dialect-lock-name table))))
+
 (define (sql-take-lock! session)
   "Take the migration lock, or say why it could not be taken.
 
 SQLite and CockroachDB have no lock statement -- on SQLite the transaction is
 the lock -- and are done before anything is asked.  MySQL's `GET_LOCK' answers 1
-when the lock is held, 0 when it waited ten seconds and gave up, and NULL when
+when the lock is held, 0 when it waited its timeout and gave up, and NULL when
 it failed: a driver that reports only whether the statement was *sent* would
 read all three as success, which is a lock that is not held at all.  PostgreSQL's
 `pg_advisory_lock' blocks until it can grant the lock, so being accepted is the
 whole of what there is to know about it -- and it is taken inside the
-transaction, where being refused is visible."
+transaction, where being refused is visible.  With `--lock-timeout' MySQL's
+`GET_LOCK' gets the seconds, and PostgreSQL polls `pg_try_advisory_lock' until
+the deadline so a stuck deploy fails with a clear message instead of hanging
+forever."
   (let* ((engine (sql-session-engine session))
          (db (sql-session-db session))
-         (statements (dialect-lock-statements engine (sql-session-table session))))
+         (table (sql-session-table session))
+         (timeout (session-option session 'lock-timeout #f))
+         (statements (dialect-lock-statements engine table
+                                              #:timeout timeout)))
     (cond
+      ((and (postgres-engine? engine)
+            (not (eq? (engine-id engine) 'cockroachdb))
+            timeout)
+       (let ((statement (dialect-try-lock-statement engine table))
+             (started (gettimeofday)))
+         (let loop ()
+           (let ((rows (fetch-sql-rows db statement
+                                       #:engine engine
+                                       #:context "taking the migration lock")))
+             (cond
+               ((lock-granted? rows) #t)
+               ((>= (seconds-since started) timeout)
+                (raise-migration-error
+                 (lock-timeout-message table timeout)))
+               (else
+                (usleep 100000)
+                (loop)))))))
       ((null? statements) #t)
       ((mysql-engine? engine)
        (let ((rows (fetch-sql-rows db (car statements)
@@ -465,8 +509,7 @@ transaction, where being refused is visible."
                                    #:context "taking the migration lock")))
          (unless (lock-granted? rows)
            (raise-migration-error
-            (format #f "could not take the migration lock ~a: another run is holding it (MySQL waits ten seconds and then answers 0)"
-                    (dialect-lock-name (sql-session-table session)))))))
+            (lock-timeout-message table timeout)))))
       (else
        (for-each (lambda (statement)
                    (execute-sql! db statement
@@ -593,7 +636,14 @@ there is a ledger to discover them in."
          (options* (append options (list (cons 'engine engine))))
          (table (or (assq-ref options 'history-table)
                     (engine-default-history-name engine)))
+         (timeout (assq-ref options 'lock-timeout))
+         (busy-timeout (and timeout
+                            (dialect-busy-timeout-statement engine timeout)))
          (db (open-database engine (connection-spec-connection spec))))
+    ;; SQLite's timeout must be in place before the ledger is created or read,
+    ;; or a locked database fails during setup without ever waiting for it.
+    (when busy-timeout
+      (execute-sql! db busy-timeout #:context "setting the SQLite busy timeout"))
     (let ((session (make-sql-session engine spec db table '() options* #f)))
       (when (session-option session 'ensure-history? #t)
         (sql-ensure-history! session))

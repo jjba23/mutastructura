@@ -186,6 +186,27 @@
                                                         mysql "migrations_history"))
                                                   (list "SELECT GET_LOCK('mutastructura:migrations_history', 10)"))
                              #:name "the lock is named and timed"))
+         (test "a lock timeout reaches each engine's own primitive"
+               #:shuffle? #f
+               (assert-equal #:expect #t
+                             #:got (contains? (car (dialect-lock-statements
+                                                    mysql "h" #:timeout 3))
+                                              "SELECT GET_LOCK('mutastructura:h', 3)")
+                             #:name "MySQL passes the seconds to GET_LOCK")
+               (assert-equal #:expect #t
+                             #:got (mentions-all? (dialect-try-lock-statement
+                                                   postgres "h")
+                                                  (list "SELECT" "pg_try_advisory_lock(" "::int"))
+                             #:name "PostgreSQL gets a non-blocking try")
+               (assert-equal #:expect #f
+                             #:got (dialect-try-lock-statement cockroach "h")
+                             #:name "CockroachDB has no advisory lock to try")
+               (assert-equal #:expect "PRAGMA busy_timeout = 5000"
+                             #:got (dialect-busy-timeout-statement sqlite 5)
+                             #:name "SQLite sets its busy timeout in milliseconds")
+               (assert-equal #:expect #f
+                             #:got (dialect-busy-timeout-statement postgres 5)
+                             #:name "and another engine needs no PRAGMA"))
          (test "a lock is released by the engine that took it"
                #:shuffle? #f
                (assert-equal #:expect #t

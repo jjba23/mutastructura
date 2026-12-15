@@ -11,15 +11,24 @@ COMMANDS:
         (default) Apply the migrations that are pending, in order, and record
         each one in the ledger. A migration that fails rolls back the whole run
         where the engine can undo DDL; where it cannot (MySQL commits DDL as it
-        runs) the message says so.
+        runs) the message says so. A pending migration older than the newest
+        applied one is held back and reported, with --out-of-order named.
+        With --sql it prints the statements as an executable script instead,
+        without needing a connection. SQL hooks in <migrations>/hooks (or
+        --hooks DIR) run inside the same transaction: before-migrate once,
+        before-each and after-each around every migration, and after-migrate
+        once before the commit. Hooks get placeholders, are not recorded in
+        the ledger, and a failure aborts the run.
     status
         Report the plan and run nothing: every migration's state, what the plan
         adds up to, and the problems it found (a file changed after it was
         applied, a ledger entry whose file has gone). Opens a session that
-        writes nothing, so it is safe against a production database.
+        writes nothing, so it is safe against a production database. With
+        --format json it prints one JSON document for scripts.
     validate
         The same plan as status, but exit 1 when the ledger and the migration
         files disagree. Made for CI, where a report nobody reads is not enough.
+        Accepts --format json too.
     rollback
         Undo applied migrations, newest first, using their *.undo.sql scripts.
         With no selection one migration is undone; --steps N undoes N, --to
@@ -36,7 +45,21 @@ COMMANDS:
         nothing. A checksum realigned by repair is knowingly accepted as is.
     clean
         Drop everything in the current schema, the ledger included. With
-        --dry-run it names what it would drop and drops nothing.
+        --dry-run it names what it would drop and drops nothing. An
+        after-clean.sql hook, when present, runs after the drops (and is
+        skipped by --dry-run). clean does not read migration files; pass -m
+        only to find <migrations>/hooks/after-clean.sql, or use --hooks DIR.
+    baseline VERSION
+        Record every versioned migration at or below VERSION as applied,
+        without running any SQL. For adopting a database that already has the
+        schema. Refuses a ledger that already has entries unless --force is
+        given. It records state only and does not verify the schema; --dry-run
+        names the rows and writes nothing.
+    lint
+        Check the migration directory without a database connection: duplicate
+        versions, undo scripts with no migration, and migrations marked
+        irreversible that still have an undo script. Exits 1 when it finds
+        something.
     help
         Display this help message and exit.
 
@@ -58,7 +81,8 @@ OPTIONS:
         The path to your migrations directory: *.sql files and their
         *.undo.sql counterparts. A file named *.repeatable.sql runs again
         whenever its contents change; the rest run once, in order.
-        Read by every command except clean.
+        Read by every command except clean; clean accepts -m only to find
+        <migrations>/hooks.
     --placeholder key=value
         Substitute ${key} with value in every migration read during this run.
         Repeat the option (--placeholder a=1 --placeholder b=2) or separate the
@@ -87,12 +111,36 @@ OPTIONS:
     --allow-irreversible
         (rollback) Undo a migration whose author marked it irreversible with
         the directive comment -- mutastructura: irreversible.
+    --sql
+        (migrate) Print the migrations as executable SQL on stdout, in order,
+        with placeholders substituted and --target honoured, and exit. Any
+        lifecycle hooks that exist are printed around the selected migrations,
+        in the order migrate runs them. The banner and report are suppressed
+        and no connection is opened. The script was not validated against a
+        live server.
+    --format json
+        (status, validate) Print the plan as one JSON document: migrations,
+        summary and problems. The banner and human report are suppressed.
+    --force
+        (baseline) Record the rows even when the ledger already has entries.
+    --hooks DIR
+        (migrate, clean) Read lifecycle SQL hooks from DIR instead of
+        <migrations>/hooks. The known hooks are before-migrate.sql,
+        before-each.sql, after-each.sql, after-migrate.sql and after-clean.sql;
+        a missing hook file is simply skipped. A hook is not a migration: it is
+        ignored by discovery and never recorded in the ledger.
+    --lock-timeout SECONDS
+        Wait at most SECONDS for the migration lock before failing with a
+        message naming the lock. 0 tries once and does not wait. PostgreSQL
+        polls pg_try_advisory_lock, MySQL passes the seconds to GET_LOCK, and
+        SQLite sets its busy timeout. Without this option, MySQL waits ten
+        seconds and PostgreSQL waits without a limit.
     --dry-run
         Read the plan and the statements of every migration that would run, and
         change nothing: no statement is sent, no ledger row is written, and the
         ledger is not created if it is missing. With clean it reports the drops,
-        with repair the rows it would fix, and with rollback the undo
-        statements it would run.
+        with repair the rows it would fix, with rollback the undo statements it
+        would run, and with baseline the rows it would record.
     -v, --verbose
         Show each statement in full -- multi-line bodies included -- instead of
         the first line of it. Without this, a run reports its summary and one

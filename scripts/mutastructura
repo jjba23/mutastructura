@@ -61,7 +61,7 @@ show_help() {
 command_name="migrate"
 
 case "${1:-}" in
-  migrate | status | validate | rollback | repair | clean)
+  migrate | status | validate | rollback | repair | clean | baseline | lint)
     command_name="${1}"
     shift
     ;;
@@ -80,7 +80,7 @@ case "${1:-}" in
 esac
 
 parsed_options=$(getopt -n "mutastructura" -o m:d:c:r:hv \
-  --long migrations:,database:,connection:,resources:,placeholder:,target:,to:,steps:,help,dry-run,out-of-order,all,allow-irreversible,verbose \
+  --long migrations:,database:,connection:,resources:,placeholder:,target:,to:,steps:,help,dry-run,out-of-order,all,allow-irreversible,verbose,sql,format:,force,hooks:,lock-timeout: \
   -- "$@")
 
 eval set -- "${parsed_options}"
@@ -152,6 +152,26 @@ while true; do
     guile_cmd_args+=("--dry-run")
     shift
     ;;
+  --sql)
+    guile_cmd_args+=("--sql")
+    shift
+    ;;
+  --format)
+    guile_cmd_args+=("--format" "${2}")
+    shift 2
+    ;;
+  --force)
+    guile_cmd_args+=("--force")
+    shift
+    ;;
+  --hooks)
+    guile_cmd_args+=("--hooks" "$(realpath -m "${2}")")
+    shift 2
+    ;;
+  --lock-timeout)
+    guile_cmd_args+=("--lock-timeout" "${2}")
+    shift 2
+    ;;
   -v | --verbose)
     guile_cmd_args+=("--verbose")
     shift
@@ -171,6 +191,13 @@ while true; do
     ;;
   esac
 done
+
+# `baseline VERSION' takes the version as its one positional argument; every
+# other command takes none.
+if [ "${command_name}" = "baseline" ] && [ "${#}" -eq 1 ]; then
+  guile_cmd_args+=("--target" "${1}")
+  shift
+fi
 
 # Anything left over is not an option this program knows and was not consumed as
 # one: it is a word nobody asked for, and running anyway would be guessing.

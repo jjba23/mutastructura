@@ -48,6 +48,7 @@
   #:use-module (rnrs bytevectors)
   #:use-module (ice-9 string-fun)
   #:use-module (ice-9 ftw)
+  #:use-module (json)
   #:use-module (gcrypt hash)
   #:use-module (gcrypt base16)
   #:export (;; --- engines ---
@@ -149,13 +150,16 @@
             history-entry->migration-file
             get-unapplied-migrations
             plan-migrations
+            plan-baseline
             plan-problems
             plan-applicable
             repair-candidates
             rollback-candidates
             rollback-plan
             migration-irreversible?
+            lint-findings
             plan-summary
+            plan->json
             unapplied-migrations
             pending-files
             checksum-mismatches))
@@ -1034,20 +1038,41 @@ opens with a comment would otherwise be reported as its comment; anything past
            'changed))
       (else 'pending))))
 
+(define (ledger-entry-migration? entry)
+  "Whether ENTRY names a migration, rather than the bootstrap ledger row.
+
+Older mutastructura versions recorded the bootstrap file
+`mutastructura-init.sql' in the ledger as if it were a migration.  Its name
+sorts above every dated one, so including it made every pending migration look
+superseded; it is not a schema migration and must not be reported as a missing
+file or be a rollback candidate.  Every other row can name a migration file:
+`migrate' accepts any `.sql' name, not only the dated and Flyway conventions,
+so only the bootstrap row itself is excluded."
+  (let ((name (history-entry-name entry)))
+    (and (string? name)
+         (not (string=? name "mutastructura-init.sql"))
+         #t)))
+
 (define (history-orphans files history)
-  "Ledger entries whose file is no longer in FILES."
+  "Ledger entries for migrations whose file is no longer in FILES."
   (let ((names (map migration-name files)))
     (filter (lambda (entry)
-              (not (member (history-entry-name entry) names)))
+              (and (ledger-entry-migration? entry)
+                   (not (member (history-entry-name entry) names))))
             history)))
 
 (define (newest-applied-version history)
-  "The order key of the newest versioned migration in the ledger, or #f."
+  "The order key of the newest versioned migration in the ledger, or #f.
+
+Rows that are not migrations -- the bootstrap ledger row among them -- do not
+have an order key and are left out: they must not decide what is out of order."
   (let ((keys (filter-map (lambda (entry)
                             (and (eq? (history-entry-kind entry) 'versioned)
-                                 (let ((key (basename-without-extension
-                                             (history-entry-name entry))))
-                                   key)))
+                                 (ledger-entry-migration? entry)
+                                 (let ((name (history-entry-name entry)))
+                                   (and name
+                                        (migration-order-key
+                                         (migration-file name))))))
                           history)))
     (and (pair? keys) (car (sort keys string>?)))))
 
@@ -1149,6 +1174,33 @@ on that day."
         (or (string<=? version target)
             (string-prefix? target version)))))
 
+(define* (plan-baseline files history #:key (target #f) (force? #f))
+  "The migration FILES a `baseline' at TARGET records as applied, in order.
+
+TARGET is required and selects the versioned files at or below it, the same
+comparison `--target' uses.  A ledger that already holds rows is refused unless
+FORCE? is given, because baselining over history rewrites what it says
+happened.  Repeatable migrations and undo scripts are never baselined."
+  (when (not target)
+    (raise-exception
+     (make-exception-with-message
+      "baseline needs a version: pass the VERSION whose migrations are already in the database")))
+  (when (and (pair? history) (not force?))
+    (raise-exception
+     (make-exception-with-message
+      (format #f "the ledger already has ~a entr~a; baselining over history is refused without --force"
+              (length history)
+              (if (= 1 (length history)) "y" "ies")))))
+  (let ((selected (filter (lambda (file)
+                            (and (eq? (migration-kind file) 'versioned)
+                                 (within-target? file target)))
+                          files)))
+    (when (null? selected)
+      (raise-exception
+       (make-exception-with-message
+        (format #f "--target ~a matches no versioned migration" target))))
+    selected))
+
 (define (plan-applicable plan)
   "The plan entries `migrate' would run, in order."
   (filter (lambda (entry)
@@ -1195,6 +1247,68 @@ its author says so."
                 (string-split (read-file path) #\newline)))
          (lambda _ #f))))
 
+(define (lint-finding check names message)
+  "One lint FINDING: what CHECK failed, the migration NAMES involved, and MESSAGE."
+  (list (cons 'check check)
+        (cons 'names names)
+        (cons 'message message)))
+
+(define* (lint-findings files #:key (read-file read-migration-text))
+  "Problems in the migration FILES that need no database to see.
+
+Three contradictions are checked: two versioned files claiming the same
+version, an undo script with no migration of that version, and a migration
+marked irreversible that still carries an undo script (which rollback will
+refuse to use unless --allow-irreversible is given)."
+  (let* ((versioned (filter (lambda (file)
+                              (eq? (migration-kind file) 'versioned))
+                            files))
+         (undos (filter (lambda (file)
+                          (eq? (migration-kind file) 'undo))
+                        files))
+         (versions (delete-duplicates (map migration-version versioned)))
+         (duplicate-findings
+          (filter-map
+           (lambda (version)
+             (let ((names (map migration-name
+                               (filter (lambda (file)
+                                         (equal? (migration-version file) version))
+                                       versioned))))
+               (and (> (length names) 1)
+                    (lint-finding 'duplicate-version names
+                                  (format #f "duplicate version ~a: ~a"
+                                          version (string-join names ", "))))))
+           versions))
+         (undo-findings
+          (filter-map
+           (lambda (undo)
+             (and (not (find (lambda (file)
+                               (equal? (migration-version file)
+                                       (migration-version undo)))
+                             versioned))
+                  (lint-finding 'undo-without-migration
+                                (list (migration-name undo))
+                                (format #f "~a has no migration of the same version"
+                                        (migration-name undo)))))
+           undos))
+         (irreversible-findings
+          (filter-map
+           (lambda (file)
+             (let ((undo (find (lambda (u)
+                                 (equal? (migration-version u)
+                                         (migration-version file)))
+                               undos)))
+               (and undo
+                    (migration-irreversible? (migration-path file) read-file)
+                    (lint-finding
+                     'irreversible-with-undo
+                     (list (migration-name file))
+                     (format #f "~a is marked irreversible but has undo script ~a; rollback blocks on it unless --allow-irreversible"
+                             (migration-name file)
+                             (migration-name undo))))))
+           versioned)))
+    (append duplicate-findings undo-findings irreversible-findings)))
+
 (define* (rollback-candidates files history #:key (read-file read-migration-text))
   "The applied versioned migrations, newest first, with the files that undo them.
 
@@ -1207,6 +1321,7 @@ rollback leaves them alone."
    (filter-map
     (lambda (entry)
       (and (eq? (history-entry-kind entry) 'versioned)
+           (ledger-entry-migration? entry)
            (let* ((name (history-entry-name entry))
                   (version (basename-without-extension name))
                   (forward (find (lambda (file)
@@ -1328,6 +1443,42 @@ An empty list means the target is already the newest applied migration."
                 (append acc (list (cons state 1))))))
         '()
         plan))
+
+(define (plan-entry->json-alist entry)
+  "One plan ENTRY as the object `status --format json' prints."
+  (list (cons 'name (format #f "~a" (or (assq-ref entry 'name) "")))
+        (cons 'version (format #f "~a" (or (assq-ref entry 'version) "")))
+        (cons 'kind (format #f "~a" (or (assq-ref entry 'kind) "")))
+        (cons 'state (format #f "~a" (or (assq-ref entry 'state) "")))
+        (cons 'checksum (or (assq-ref entry 'checksum) ""))
+        (cons 'applied_on (let ((value (assq-ref entry 'applied-on)))
+                            (if value (format #f "~a" value) 'null)))
+        (cons 'execution_time (let ((value (assq-ref entry 'execution-time)))
+                                (if (number? value) value 0)))
+        (cons 'success (and (assq-ref entry 'success) #t))))
+
+(define (plan-problem->json-alist entry)
+  (list (cons 'name (format #f "~a" (or (assq-ref entry 'name) "")))
+        (cons 'state (format #f "~a" (or (assq-ref entry 'state) "")))))
+
+(define (plan->json plan)
+  "PLAN as a JSON object, the machine-readable form of `status'.
+
+The document carries `migrations' (one object per plan entry, with name,
+version, kind, state, checksum, applied_on, execution_time and success),
+`summary' (total plus a count per state) and `problems' (the entries
+`validate' would refuse)."
+  (scm->json-string
+   (list (cons 'summary
+               (cons (cons 'total (length plan))
+                     (map (lambda (cell)
+                            (cons (car cell) (cdr cell)))
+                          (plan-summary plan))))
+         (cons 'problems
+               (list->vector (map plan-problem->json-alist
+                                  (plan-problems plan))))
+         (cons 'migrations
+               (list->vector (map plan-entry->json-alist plan))))))
 
 (define (get-unapplied-migrations migration-entries migrations-history)
   "The paths in MIGRATION-ENTRIES that MIGRATIONS-HISTORY has never seen.
