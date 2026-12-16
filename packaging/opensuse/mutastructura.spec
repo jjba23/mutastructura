@@ -20,7 +20,7 @@
 %global debug_package %{nil}
 
 Name:           mutastructura
-Version:        0.10.0
+Version:        0.11.0
 Release:        0
 Summary:        Relational database schema migrations in Guile Scheme
 License:        MIT
@@ -104,6 +104,8 @@ cp -r resources/. "%{buildroot}%{_datadir}/mutastructura/resources/"
 %{_datadir}/mutastructura/resources
 
 %changelog
+* Wed Dec 16 2026 Josep Bigorra <jjbigorra@gmail.com> - 0.11.0
+- Add configuration files in JSON, YAML, TOML and Scheme with CLI flag precedence and environment connection references; add optional live PostgreSQL and MySQL integration tests for hooks, baseline and --lock-timeout.
 * Tue Dec 15 2026 Josep Bigorra <jjbigorra@gmail.com> - 0.10.0
 - Add lifecycle SQL hooks, configurable lock timeouts, baseline VERSION, offline migrate --sql output, JSON status/validate, and lint; fix planning so the legacy bootstrap ledger row no longer holds back every pending migration or appears as a missing or rollback-candidate row.
 * Fri Dec 11 2026 Josep Bigorra <jjbigorra@gmail.com> - 0.9.28

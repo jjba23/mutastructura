@@ -33,6 +33,12 @@ This project adheres loosely to [[https://semver.org/spec/v2.0.0.html][Semantic 
 
 *[Released]*
 
+** v0.11.0 (2026-12-16)
+
+*** Changed
+
+- Add configuration files in JSON, YAML, TOML and Scheme with CLI flag precedence and environment connection references; add optional live PostgreSQL and MySQL integration tests for hooks, baseline and --lock-timeout.
+
 ** v0.10.0 (2026-12-15)
 
 *** Changed
