@@ -149,6 +149,19 @@ OPTIONS:
         (optional) Path to internal application resources (used for development and installation)
         bundled from ./resources dir
 
+CONFIGURATION FILE:
+    One of .mutastructura.json, .mutastructura.yaml/.yml, .mutastructura.toml
+    or .mutastructura.scm in the working directory fills in migrations,
+    connection, database and resources when the matching option is not given.
+    Command-line flags win over the file. "connection" may be "${NAME}" or
+    "$NAME" to read the value from an environment variable; an unset variable
+    is an error when the connection is used. All formats are flat mappings of
+    those keys to non-empty strings; nested structures and YAML anchors,
+    aliases or tags are refused. The Scheme
+    file is an association list of symbols to strings (optionally quoted),
+    parsed without evaluation. More than one config file, or a bad file (malformed input,
+    unknown or duplicate keys, wrong types), exits 1.
+
 EXIT STATUS:
     0   the command did what it was asked to do (and rollback --all, which
         exits 0 when it undid everything reversible and stopped at a boundary).

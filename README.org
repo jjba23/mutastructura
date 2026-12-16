@@ -141,6 +141,11 @@ purpose.
 - *~--lock-timeout SECONDS~* makes a waiting migration lock fail with a clear
   message instead of hanging: ~pg_try_advisory_lock~ in a loop on PostgreSQL,
   ~GET_LOCK~'s timeout on MySQL, and SQLite's busy timeout.
+- *A configuration file* (~.mutastructura.json~, ~.yaml~/~.yml~, ~.toml~ or
+  ~.scm~ in the working directory) supplies ~migrations~, ~connection~,
+  ~database~ and ~resources~, so ~-m~, ~-c~, ~-d~ and ~-r~ are not repeated on
+  every command. Flags win over the file, and ~connection~ may name an
+  environment variable.
 - *~--target~ and ~--out-of-order~* for controlled forward runs, like Flyway's
   ~target~ and ~outOfOrder~.
 - *Transactional runs* where the engine can undo DDL. On MySQL, which commits DDL
@@ -774,8 +779,10 @@ STOPPED BEFORE 2026-04-01_init.sql: no undo script.
 :CUSTOM_ID: configuration-and-options-optiones
 :END:
 
-There is no configuration file to learn. Everything is a command-line option;
-the defaults are the safe ones.
+Everything is a command-line option, and the defaults are the safe ones. Four
+of them can instead come from a configuration file in the directory where you
+run the command, so you do not repeat ~-m~, ~-c~, ~-d~ and ~-r~ on every
+command.
 
 | Option                 | Applies to                       | Meaning                                                                  |
 |------------------------+----------------------------------+--------------------------------------------------------------------------|
@@ -798,6 +805,89 @@ the defaults are the safe ones.
 | ~--dry-run~            | migrate, rollback, repair, clean, baseline | Report statements, drops, repairs, undo statements or baseline rows; change nothing |
 | ~-v~, ~--verbose~      | all                              | Show each statement in full, not just its first line                     |
 | ~-h~, ~--help~         | --                               | Show help and exit                                                       |
+
+** Configuration file
+:PROPERTIES:
+:CUSTOM_ID: configuration-file
+:END:
+
+Put one configuration file in the directory where you run ~mutastructura~.
+The format is chosen by its name: ~.mutastructura.json~, ~.mutastructura.yaml~
+(or ~.mutastructura.yml~), ~.mutastructura.toml~ or ~.mutastructura.scm~.
+All four name the same flat keys:
+
+| Key            | Same as                | Meaning                                    |
+|----------------+------------------------+--------------------------------------------|
+| ~migrations~   | ~-m~, ~--migrations~   | Migration directory                        |
+| ~connection~   | ~-c~, ~--connection~   | URL or the driver's own connection string  |
+| ~database~     | ~-d~, ~--database~     | Engine id or alias                         |
+| ~resources~    | ~-r~, ~--resources~    | Bundled resources directory                |
+
+#+begin_src json
+{
+  "database": "sqlite3",
+  "connection": "./app.db",
+  "migrations": "./migrations",
+  "resources": "./resources"
+}
+#+end_src
+
+#+begin_src yaml
+# .mutastructura.yaml or .mutastructura.yml
+database: sqlite3
+connection: "./app.db"
+migrations: ./migrations
+resources: ./resources
+#+end_src
+
+#+begin_src toml
+# .mutastructura.toml
+database = "sqlite3"
+connection = "./app.db"
+migrations = "./migrations"
+resources = "./resources"
+#+end_src
+
+#+begin_src scheme
+;; .mutastructura.scm -- a quoted association list, never evaluated
+'((database "sqlite3")
+  (connection . "./app.db")
+  (migrations "migrations")
+  (resources "resources"))
+#+end_src
+
+#+begin_src shell
+mutastructura migrate
+mutastructura status
+mutastructura rollback --dry-run
+#+end_src
+
+The accepted shapes are deliberately small: a flat mapping of the four keys
+to non-empty strings. In YAML only top-level `key: value` lines are read, with
+plain or quoted strings and `#` comments; nested mappings, lists, flow
+collections, block scalars, anchors, aliases, tags and non-string scalars
+(numbers, booleans, null) are refused. In TOML only top-level `key = "value"` (or literal `'value'`)
+lines are read; tables, arrays and non-string values are refused. In Scheme the
+file is an association list of symbols to strings using either `(key "value")`
+or `(key . "value")` entries, optionally quoted with `'` or `(quote ...)`;
+Mutastructura parses it with its own limited reader, never reads or evaluates
+it, and refuses procedure calls, reader syntax and other forms. Quote a value
+that looks like a number or boolean in YAML.
+
+Command-line flags win over the file: ~mutastructura migrate -m ./other~
+reads the migration directory from the flag and the other keys from the file.
+A missing file is ignored. Only one configuration file may exist in the
+working directory; two or more stop the command with exit status 1. A file that
+exists must be valid for its format with only the keys above and non-empty
+string values; a typo, a duplicate key or a malformed value stops the command
+with exit status 1 instead of being ignored. Values are used the way a flag
+value is, so relative paths are relative to the working directory.
+
+Never commit a password. Write ~connection~ as ~"${DATABASE_URL}"~ (or
+~"$DATABASE_URL"~) and Mutastructura reads the connection from that environment
+variable when the connection is needed; an unset variable is an error then,
+not for a command that does not use the connection. A literal value is used as
+written.
 
 ** Connection URLs
 :PROPERTIES:
@@ -1014,6 +1104,20 @@ placeholder substitution, ledger reading, planning, rollback) and the SQL
 runner against a real SQLite database in ~/tmp~. When you fix a bug, add the case
 that would have caught it -- the tests are the specification.
 
+Optional live PostgreSQL and MySQL integration tests cover hooks, baseline and
+~--lock-timeout~. They are skipped unless their URL variables are set; each
+URL must name an *empty, disposable database*, because the tests drop and
+recreate their own tables and the ~migrations_history~ ledger between cases:
+
+#+begin_src shell
+MUTASTRUCTURA_TEST_POSTGRES_URL='postgresql://postgres:postgres@127.0.0.1:5432/mutastructura_test' \
+MUTASTRUCTURA_TEST_MYSQL_URL='mysql://root:secret@127.0.0.1:3306/mutastructura_test' \
+  maak test
+#+end_src
+
+Set only the variable for the engine you want to exercise. A set variable is
+not a skip: if its server cannot be reached the suite fails.
+
 ** Layout
 :PROPERTIES:
 :CUSTOM_ID: layout
@@ -1023,6 +1127,7 @@ that would have caught it -- the tests are the specification.
 src/mutastructura/
   mutastructura.scm        the pure core: engines, discovery, planning
   main.scm                 the CLI
+  config.scm               safe config file readers: JSON, YAML, TOML, Scheme
   persistence/
     runners.scm            family -> runner dispatch
     migration-runner.scm   the SQL runner and ledger
@@ -1090,8 +1195,7 @@ See [[file:ROADMAP.org][ROADMAP.org]] for a full comparison with Alembic, Django
 Flyway, Liquibase and yoyo, and for the prioritised plan. The short version:
 
 - *Next:* per-migration transaction control (~-- mutastructura:
-  no-transaction~) and a configuration file so ~-m~, ~-d~, ~-c~ and ~-r~ are
-  not repeated.
+  no-transaction~).
 - *Later:* migration dependencies, squashing and multi-schema targets.
 - *Deliberately not:* model autogeneration, branch/merge revision graphs, and
   live-schema drift detection. Mutastructura is SQL-first; those belong to

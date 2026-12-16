@@ -86,6 +86,12 @@
 ;;
 ;; `clean' needs no migration directory; every other command needs one, and the
 ;; help text says which is which, and so does the message when one is missing.
+;;
+;; Four of the options -- --migrations, --connection, --database and --resources
+;; -- may be read from `.mutastructura.json', `.mutastructura.yaml'/`.yml',
+;; `.mutastructura.toml' or `.mutastructura.scm' in the current directory when
+;; the command line did not give them.  Flags win over the file; a connection
+;; written as `${NAME}' is read from the environment rather than committed.
 
 ;;; Code:
 
@@ -96,8 +102,10 @@
   #:use-module (ice-9 getopt-long)
   #:use-module (ice-9 textual-ports)
   #:use-module (srfi srfi-1)
+  #:use-module (srfi srfi-13)
   #:use-module (ice-9 string-fun)
   #:use-module (mutastructura mutastructura)
+  #:use-module (mutastructura config)
   #:use-module (mutastructura persistence runners)
   #:use-module (mutastructura persistence dialect)
   #:use-module (mutastructura persistence util)
@@ -146,11 +154,13 @@ that named another engine are all things a person reads and acts on, and none of
 them needs the evaluator's stack to go with it."
   (catch #t
          (lambda ()
-           (let* ((options (getopt-long args option-spec))
+           (let* ((options (with-config (getopt-long args option-spec)))
                   (format-name (option-ref options 'format #f)))
              ;; Reports for machines and scripts for a DBA must be the only thing
-             ;; on stdout: a banner would make the output unparseable.
+             ;; on stdout: a banner would make the output unparseable.  `help'
+             ;; prints only the help text, as it always has.
              (unless (or (option-ref options 'sql #f)
+                         (equal? (option-ref options 'command #f) "help")
                          (and format-name (string=? format-name "json")))
                (log-banner))
              (dispatch options)))
@@ -201,8 +211,7 @@ its own report is more truthful than a summary of ours."
                                                       "--database")))
                (runner (runner-for-engine engine))
                (connection (and (not (or sql? lint?))
-                                (required-option options 'connection
-                                                 "--connection")))
+                                (required-connection options)))
                (spec (and connection
                           (connection-spec-of connection engine))))
           (begin
@@ -322,6 +331,92 @@ as `lock-timeout' seconds; when it is absent the engine's default stands."
         (format #f "~a is required: run mutastructura --help for the options"
                 flag)))))
 
+(define (required-connection options)
+  "The connection OPTIONS name, resolving a configured ${NAME} from the environment.
+
+Resolution happens here, after the command line has had its say and only for a
+command that opens a connection, so `-c' and connection-free commands (`lint',
+`--sql') never depend on a configured environment variable."
+  (or (option-ref options 'connection #f)
+      (let ((configured (option-ref options 'config-connection #f)))
+        (if configured
+            (resolve-config-connection configured)
+            (raise-exception
+             (make-exception-with-message
+              "--connection is required: run mutastructura --help for the options"))))))
+
+;;; ---------------------------------------------------------------------------
+;;; configuration file
+;;; ---------------------------------------------------------------------------
+
+(define (environment-variable-name? name)
+  "Whether NAME can be an environment variable name."
+  (and (> (string-length name) 0)
+       (every (lambda (c)
+                (or (char-alphabetic? c)
+                    (char-numeric? c)
+                    (char=? c #\_)))
+              (string->list name))))
+
+(define (connection-env-name value)
+  "The environment variable VALUE names, or #f when VALUE is a literal.
+
+A connection of the form `${NAME}' or `$NAME' names an environment variable,
+so a committed config file does not have to hold a password."
+  (let ((n (string-length value)))
+    (cond
+      ((and (> n 3)
+            (string-prefix? "${" value)
+            (string-suffix? "}" value)
+            (environment-variable-name? (substring value 2 (- n 1))))
+       (substring value 2 (- n 1)))
+      ((and (> n 1)
+            (char=? (string-ref value 0) #\$)
+            (environment-variable-name? (substring value 1 n)))
+       (substring value 1 n))
+      (else #f))))
+
+(define (resolve-config-connection value)
+  "The connection VALUE, read from the environment when it names a variable."
+  (let ((name (connection-env-name value)))
+    (if (not name)
+        value
+        (let ((from-env (getenv name)))
+          (if (and from-env (not (string=? from-env "")))
+              from-env
+              (config-error
+               (format #f
+                       "configuration key \"connection\" names environment variable ~a, which is not set"
+                       name)))))))
+
+(define (with-config options)
+  "OPTIONS with the configuration file filling in the keys the command line left out.
+
+Command-line flags win over the configuration file.  The configured connection
+is kept raw under `config-connection' and resolved only when a command that
+opens a connection selects it.  When the launcher script did not pass
+`--resources', it exports MUTASTRUCTURA_DEFAULT_RESOURCES with the installed
+resources directory; that is the last fallback."
+  (let* ((config (read-configuration))
+         (merged (fold (lambda (key merged)
+                         (let ((value (assoc-ref config key)))
+                           (if (or (not value) (assq key merged))
+                               merged
+                               (append merged (list (cons key value))))))
+                       options
+                       '(migrations database resources)))
+         (configured-connection (assoc-ref config 'connection))
+         (merged (if configured-connection
+                     (append merged
+                             (list (cons 'config-connection
+                                         configured-connection)))
+                     merged))
+         (default-resources (getenv "MUTASTRUCTURA_DEFAULT_RESOURCES")))
+    (if (or (not default-resources) (assq 'resources merged))
+        merged
+        (append merged
+                (list (cons 'resources default-resources))))))
+
 (define (parse-steps text)
   "The positive whole number TEXT names, or #f when there is no TEXT."
   (if (not text)
@@ -358,10 +453,19 @@ as `lock-timeout' seconds; when it is absent the engine's default stands."
                   text
                   (string-join (map symbol->string commands) ", ")))))))
 
-(define (show-help resources)
-  "Print the help text bundled in RESOURCES, when it is there to print."
+(define (help-text-file resources)
+  "The help.txt file inside RESOURCES, or #f when it is not there."
   (let ((file (and resources (format #f "~a/help.txt" resources))))
-    (if (and file (file-exists? file))
+    (and file (file-exists? file) file)))
+
+(define (show-help resources)
+  "Print the help text bundled in RESOURCES, when it is there to print.
+
+When a configured resources directory has no help.txt of its own, the installed
+directory the launcher exported is tried before the short built-in summary."
+  (let ((file (or (help-text-file resources)
+                  (help-text-file (getenv "MUTASTRUCTURA_DEFAULT_RESOURCES")))))
+    (if file
         (display (call-with-input-file file get-string-all))
         (format #t "~%USAGE: mutastructura <command> [OPTIONS]~%   commands: ~a~%"
                 (string-join (map symbol->string commands) ", ")))))

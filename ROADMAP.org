@@ -307,13 +307,16 @@ developer familiar with the code.
   module that would return with it, or a tiny writer.
 - *Effort*: S. *Risk*: low.
 
-*** 7. Configuration file and environment
+*** 7. Configuration file and environment (implemented)
 
 - *Why*: repeating ~-m~, ~-d~, ~-c~ and ~-r~ is the commonest papercut; Flyway
   and Liquibase both have configuration files, and Django has settings.
-- *Shape*: a ~.mutastructura.scm~ (it is a Guile project) or a simple key=value
-  file at the migration directory root, with flags overriding it.  Connection
-  strings may come from environment variables, never from the committed file.
+- *Shape*: one of ~.mutastructura.json~, ~.mutastructura.yaml~/~.yml~,
+  ~.mutastructura.toml~ or ~.mutastructura.scm~ in the working directory
+  supplies ~migrations~, ~connection~, ~database~ and ~resources~, with flags
+  overriding it.  The Scheme form is data parsed without evaluation.  Only one
+  file may exist.  ~connection~ may be ~"${NAME}"~ or ~"$NAME"~ to read the
+  connection from an environment variable, never from the committed file.
 - *Effort*: S/M. *Risk*: low, with a strict precedence rule.
 
 ** P2 -- larger bets

@@ -48,6 +48,32 @@
   (call-with-output-file path
     (lambda (port) (display text port))))
 
+(define (with-directory directory thunk)
+  "Call THUNK with DIRECTORY as the current directory, then return."
+  (let ((previous (getcwd)))
+    (dynamic-wind
+     (lambda () (chdir directory))
+     thunk
+     (lambda () (chdir previous)))))
+
+(define (write-config! directory text)
+  "Write TEXT as the JSON configuration file in DIRECTORY."
+  (write-file! (format #f "~a/.mutastructura.json" directory) text))
+
+(define (write-config-named! directory name text)
+  "Write TEXT as the named configuration file NAME in DIRECTORY."
+  (write-file! (format #f "~a/~a" directory name) text))
+
+(define config-file-names
+  '(".mutastructura.json" ".mutastructura.yaml" ".mutastructura.yml"
+    ".mutastructura.toml" ".mutastructura.scm"))
+
+(define (remove-config-files! directory)
+  (for-each (lambda (name)
+              (let ((path (format #f "~a/~a" directory name)))
+                (when (file-exists? path) (delete-file path))))
+            config-file-names))
+
 (define (run-main args)
   "The whole output MAIN writes for ARGS, whose first word is the command."
   (with-output-to-string
@@ -660,6 +686,477 @@ rows the ledger already holds."
            (lambda () (sql-close! holder)))))
       (lambda () (cleanup-directory! dir))))))
 
+(define (config-file-case vc)
+  "A config file in the working directory supplies database, connection, migrations and resources."
+  (verdict
+   vc
+   (let* ((dir (scratch-directory "config"))
+          (migrations (format #f "~a/migrations" dir))
+          (db (format #f "~a/app.db" dir))
+          (resources (format #f "~a/resources" dir)))
+     (mkdir migrations)
+     (mkdir resources)
+     (dynamic-wind
+      (lambda () #t)
+      (lambda ()
+        (write-file! (format #f "~a/2026-01-01_00:00:00_init.sql" migrations)
+                     "CREATE TABLE from_config (id INTEGER);\n")
+        (write-file! (format #f "~a/help.txt" resources)
+                     "CONFIG HELP MARKER\n")
+        (write-config! dir
+                       (format #f "{\"database\":\"sqlite3\",\"connection\":\"~a\",\"migrations\":\"~a\",\"resources\":\"~a\"}\n"
+                               db migrations resources))
+        (with-directory
+         dir
+         (lambda ()
+           (let* ((migrate (run-main-capture (list "migrate")))
+                  (help (run-main (list "help")))
+                  (tables (sqlite-values
+                           db
+                           "SELECT name FROM sqlite_master WHERE type = 'table'")))
+             (list
+              ((assert-equal #:expect 0 #:got (assq-ref migrate 'exit)
+                             #:name "migrate with no -m, -c or -d exits 0")
+               vc)
+              ((assert-true (contains? (assq-ref migrate 'out)
+                                       "MIGRATIONS COMPLETED SUCCESSFULLY")
+                            #:name "and applies the migrations named by the config file")
+               vc)
+              ((assert-true (and (member "from_config" tables) #t)
+                            #:name "creating the configured migration's table")
+               vc)
+              ((assert-true (contains? help "CONFIG HELP MARKER")
+                            #:name "and resources from the config file provide the help text")
+               vc))))))
+      (lambda () (cleanup-directory! dir))))))
+
+(define (config-precedence-case vc)
+  "Command-line flags take precedence over the configuration file."
+  (verdict
+   vc
+   (let* ((dir (scratch-directory "config-precedence"))
+          (config-migrations (format #f "~a/config-migrations" dir))
+          (flag-migrations (format #f "~a/flag-migrations" dir))
+          (flag-db (format #f "~a/flag.db" dir))
+          (partial-db (format #f "~a/partial.db" dir))
+          (config-resources (format #f "~a/config-resources" dir))
+          (flag-resources (format #f "~a/flag-resources" dir)))
+     (mkdir config-migrations)
+     (mkdir flag-migrations)
+     (mkdir config-resources)
+     (mkdir flag-resources)
+     (dynamic-wind
+      (lambda () #t)
+      (lambda ()
+        (write-file! (format #f "~a/2026-01-01_00:00:00_config.sql" config-migrations)
+                     "CREATE TABLE from_config (id INTEGER);\n")
+        (write-file! (format #f "~a/2026-01-01_00:00:00_flag.sql" flag-migrations)
+                     "CREATE TABLE from_flag (id INTEGER);\n")
+        (write-file! (format #f "~a/help.txt" config-resources)
+                     "CONFIG HELP MARKER\n")
+        (write-file! (format #f "~a/help.txt" flag-resources)
+                     "FLAG HELP MARKER\n")
+        (write-config! dir
+                       (format #f "{\"database\":\"mysql\",\"connection\":\"unused:connection:dsn\",\"migrations\":\"~a\",\"resources\":\"~a\"}\n"
+                               config-migrations config-resources))
+        (with-directory
+         dir
+         (lambda ()
+           (let* ((help (run-main (list "help" "--resources" flag-resources)))
+                  (migrate (run-main-capture
+                            (list "migrate" "-d" "sqlite3" "-c" flag-db
+                                  "-m" flag-migrations)))
+                  (tables (sqlite-values
+                           flag-db
+                           "SELECT name FROM sqlite_master WHERE type = 'table'")))
+             ;; The next config uses sqlite3: -m overrides only the migration
+             ;; directory, while database and connection come from the file.
+             (write-config! dir
+                            (format #f "{\"database\":\"sqlite3\",\"connection\":\"~a\",\"migrations\":\"~a\"}\n"
+                                    partial-db config-migrations))
+             (let* ((partial (run-main-capture (list "migrate" "-m" flag-migrations)))
+                    (partial-tables
+                     (sqlite-values
+                      partial-db
+                      "SELECT name FROM sqlite_master WHERE type = 'table'")))
+               (list
+                ((assert-true (and (contains? help "FLAG HELP MARKER")
+                                   (not (contains? help "CONFIG HELP MARKER")))
+                              #:name "-r overrides the configured resources directory")
+                 vc)
+                ((assert-equal #:expect 0 #:got (assq-ref migrate 'exit)
+                               #:name "-d, -c and -m override the config file")
+                 vc)
+                ((assert-true (and (member "from_flag" tables) #t)
+                              #:name "using the flag migration directory and database")
+                 vc)
+                ((assert-false (member "from_config" tables)
+                               #:name "not the config file's migration directory")
+                 vc)
+                ((assert-equal #:expect 0 #:got (assq-ref partial 'exit)
+                               #:name "-m overrides migrations while the config still supplies -d and -c")
+                 vc)
+                ((assert-true (and (member "from_flag" partial-tables) #t)
+                              #:name "using the flag migrations with the configured database")
+                 vc)
+                ((assert-false (member "from_config" partial-tables)
+                               #:name "and not the configured migration directory")
+                 vc)))))))
+      (lambda () (cleanup-directory! dir))))))
+
+(define (config-environment-case vc)
+  "A connection written as ${NAME} in the config file is read from the environment."
+  (verdict
+   vc
+   (let* ((dir (scratch-directory "config-env"))
+          (migrations (format #f "~a/migrations" dir))
+          (db (format #f "~a/env.db" dir))
+          (override-db (format #f "~a/override.db" dir))
+          (variable "MUTASTRUCTURA_TEST_CONFIG_DB")
+          (previous (getenv variable)))
+     (mkdir migrations)
+     (dynamic-wind
+      (lambda () #t)
+      (lambda ()
+        (write-file! (format #f "~a/2026-01-01_00:00:00_init.sql" migrations)
+                     "CREATE TABLE from_env (id INTEGER);\n")
+        (write-config! dir
+                       (format #f "{\"database\":\"sqlite3\",\"connection\":\"${~a}\",\"migrations\":\"migrations\"}\n"
+                               variable))
+        (with-directory
+         dir
+         (lambda ()
+           (setenv variable db)
+           (let ((ok (run-main-capture (list "migrate"))))
+             (unsetenv variable)
+             (let* ((missing (run-main-capture (list "status")))
+                    (tables (sqlite-values
+                             db
+                             "SELECT name FROM sqlite_master WHERE type = 'table'"))
+                    (override (run-main-capture (list "migrate" "-c" override-db)))
+                    (override-tables
+                     (sqlite-values
+                      override-db
+                      "SELECT name FROM sqlite_master WHERE type = 'table'"))
+                    (lint (run-main-capture (list "lint")))
+                    (sql (run-main-capture (list "migrate" "--sql"))))
+               (list
+                ((assert-equal #:expect 0 #:got (assq-ref ok 'exit)
+                               #:name "the configured environment variable supplies the connection")
+                 vc)
+                ((assert-true (and (member "from_env" tables) #t)
+                              #:name "and the relative migrations path resolves from the working directory")
+                 vc)
+                ((assert-equal #:expect 1 #:got (assq-ref missing 'exit)
+                               #:name "an unset environment variable exits 1")
+                 vc)
+                ((assert-true (and (contains? (assq-ref missing 'err) variable)
+                                   (contains? (assq-ref missing 'err) "connection"))
+                              #:name "and the error names the variable and the key")
+                 vc)
+                ((assert-equal #:expect 0 #:got (assq-ref override 'exit)
+                               #:name "-c overrides the environment reference without reading it")
+                 vc)
+                ((assert-true (and (member "from_env" override-tables) #t)
+                              #:name "and applies the migration to the flag connection")
+                 vc)
+                ((assert-equal #:expect 0 #:got (assq-ref lint 'exit)
+                               #:name "lint does not need the configured connection variable")
+                 vc)
+                ((assert-true (contains? (assq-ref lint 'out) "LINT PASSED")
+                              #:name "and passes with the variable unset")
+                 vc)
+                ((assert-equal #:expect 0 #:got (assq-ref sql 'exit)
+                               #:name "migrate --sql does not need the configured connection variable")
+                 vc)
+                ((assert-true (contains? (assq-ref sql 'out) "CREATE TABLE from_env")
+                              #:name "and prints the migration")
+                 vc)))))))
+      (lambda ()
+        (if previous
+            (setenv variable previous)
+            (unsetenv variable)))))))
+
+(define (config-error-case vc)
+  "A malformed configuration file and its unknown keys fail cleanly."
+  (verdict
+   vc
+   (let ((dir (scratch-directory "config-error")))
+     (dynamic-wind
+      (lambda () #t)
+      (lambda ()
+        (with-directory
+         dir
+         (lambda ()
+           (write-config! dir "{ not json\n")
+           (let ((malformed (run-main-capture (list "status"))))
+             (write-config! dir
+                            "{\"database\":\"sqlite3\",\"databse\":\"sqlite3\"}\n")
+             (let ((unknown (run-main-capture (list "status"))))
+               (write-config! dir "{\"database\": 3}\n")
+               (let ((wrong-type (run-main-capture (list "status"))))
+                 (write-config! dir
+                                "{\"database\":\"sqlite3\",\"database\":\"sqlite3\"}\n")
+                 (let ((duplicate (run-main-capture (list "status"))))
+                   (list
+                    ((assert-equal #:expect 1 #:got (assq-ref malformed 'exit)
+                                   #:name "malformed JSON exits 1")
+                     vc)
+                    ((assert-true (and (contains? (assq-ref malformed 'err)
+                                                  ".mutastructura.json")
+                                       (contains? (assq-ref malformed 'err) "JSON"))
+                                  #:name "and names the config file and the format")
+                     vc)
+                    ((assert-equal #:expect 1 #:got (assq-ref unknown 'exit)
+                                   #:name "an unknown key exits 1")
+                     vc)
+                    ((assert-true (and (contains? (assq-ref unknown 'err) "databse")
+                                       (contains? (assq-ref unknown 'err) "unknown key"))
+                                  #:name "and names the unknown key")
+                     vc)
+                    ((assert-equal #:expect 1 #:got (assq-ref wrong-type 'exit)
+                                   #:name "a non-string value exits 1")
+                     vc)
+                    ((assert-true (and (contains? (assq-ref wrong-type 'err) "database")
+                                       (contains? (assq-ref wrong-type 'err) "string"))
+                                  #:name "and says the value must be a string")
+                     vc)
+                    ((assert-equal #:expect 1 #:got (assq-ref duplicate 'exit)
+                                   #:name "a duplicate key exits 1")
+                     vc)
+                    ((assert-true (and (contains? (assq-ref duplicate 'err)
+                                                  "duplicate key")
+                                       (contains? (assq-ref duplicate 'err) "database"))
+                                  #:name "and names the repeated key")
+                     vc)))))))))
+      (lambda () (cleanup-directory! dir))))))
+
+(define (config-formats-case vc)
+  "JSON, YAML, TOML and Scheme configuration files all run the configured migration."
+  (verdict
+   vc
+   (let* ((dir (scratch-directory "config-formats"))
+          (migrations (format #f "~a/migrations" dir)))
+     (mkdir migrations)
+     (dynamic-wind
+      (lambda () #t)
+      (lambda ()
+        (write-file! (format #f "~a/2026-01-01_00:00:00_init.sql" migrations)
+                     "CREATE TABLE configured (id INTEGER);\n")
+        (with-directory
+         dir
+         (lambda ()
+           (let loop ((formats
+                       (list
+                        (list ".mutastructura.json" "json")
+                        (list ".mutastructura.yaml" "yaml")
+                        (list ".mutastructura.yml" "yml")
+                        (list ".mutastructura.toml" "toml")
+                        (list ".mutastructura.scm" "scheme")))
+                      (results '()))
+             (if (null? formats)
+                 (reverse results)
+                 (let* ((entry (car formats))
+                        (name (car entry))
+                        (tag (cadr entry))
+                        (db (format #f "~a/~a.db" dir tag))
+                        (config
+                         (cond
+                          ((string=? tag "json")
+                           (format #f "{\"database\":\"sqlite3\",\"connection\":\"~a\",\"migrations\":\"~a\"}\n"
+                                   db migrations))
+                          ((string-suffix? ".yaml" name)
+                           (format #f "# YAML config\ndatabase: sqlite3\nconnection: \"~a\"\nmigrations: ~a\n"
+                                   db migrations))
+                          ((string-suffix? ".yml" name)
+                           (format #f "database: sqlite3\nconnection: ~a\nmigrations: ~a\n"
+                                   db migrations))
+                          ((string-suffix? ".toml" name)
+                           (format #f "# TOML config\ndatabase = \"sqlite3\"\nconnection = \"~a\"\nmigrations = '~a'\n"
+                                   db migrations))
+                          (else
+                           (format #f ";; Scheme config\n'((database \"sqlite3\")\n  (connection \"~a\")\n  (migrations . \"~a\"))\n"
+                                   db migrations)))))
+                   (remove-config-files! dir)
+                   (write-config-named! dir name config)
+                   (let* ((run (run-main-capture (list "migrate")))
+                          (tables (sqlite-values
+                                   db
+                                   "SELECT name FROM sqlite_master WHERE type = 'table'"))
+                          (next
+                           (append
+                            results
+                            (list
+                             ((assert-equal #:expect 0 #:got (assq-ref run 'exit)
+                                            #:name (format #f "~a config runs migrate" name))
+                              vc)
+                             ((assert-true (and (member "configured" tables) #t)
+                                           #:name (format #f "~a config applied the configured migration" name))
+                              vc)))))
+                     (loop (cdr formats) next))))))))
+      (lambda () (cleanup-directory! dir))))))
+
+(define (config-format-error-case vc)
+  "More than one configuration file and malformed YAML, TOML or Scheme fail cleanly."
+  (verdict
+   vc
+   (let* ((dir (scratch-directory "config-format-error"))
+          (marker (format #f "~a/side-effect" dir)))
+     (dynamic-wind
+      (lambda () #t)
+      (lambda ()
+        (with-directory
+         dir
+         (lambda ()
+           (remove-config-files! dir)
+           (write-config-named! dir ".mutastructura.json" "{\"database\":\"sqlite3\"}\n")
+           (write-config-named! dir ".mutastructura.toml" "database = \"sqlite3\"\n")
+           (let ((multiple (run-main-capture (list "status"))))
+             (remove-config-files! dir)
+             (write-config-named! dir ".mutastructura.yaml"
+                                  "database: [sqlite3]\n")
+             (let ((yaml (run-main-capture (list "status"))))
+               (remove-config-files! dir)
+               (write-config-named! dir ".mutastructura.toml"
+                                    "database = sqlite3\n")
+               (let ((toml (run-main-capture (list "status"))))
+                 (remove-config-files! dir)
+                 (write-config-named! dir ".mutastructura.scm"
+                                      (format #f "'((database \"sqlite3\")\n  (connection (system \"touch ~a\")))\n" marker))
+                 (let ((scheme (run-main-capture (list "status"))))
+                   (list
+                    ((assert-equal #:expect 1 #:got (assq-ref multiple 'exit)
+                                   #:name "two configuration files exit 1")
+                     vc)
+                    ((assert-true (and (contains? (assq-ref multiple 'err)
+                                                  ".mutastructura.json")
+                                       (contains? (assq-ref multiple 'err)
+                                                  ".mutastructura.toml")
+                                       (contains? (assq-ref multiple 'err) "more than one"))
+                                  #:name "and names both files")
+                     vc)
+                    ((assert-equal #:expect 1 #:got (assq-ref yaml 'exit)
+                                   #:name "malformed YAML exits 1")
+                     vc)
+                    ((assert-true (and (contains? (assq-ref yaml 'err)
+                                                  ".mutastructura.yaml")
+                                       (contains? (assq-ref yaml 'err) "YAML"))
+                                  #:name "and names the YAML file and format")
+                     vc)
+                    ((assert-equal #:expect 1 #:got (assq-ref toml 'exit)
+                                   #:name "a non-string TOML value exits 1")
+                     vc)
+                    ((assert-true (and (contains? (assq-ref toml 'err)
+                                                  ".mutastructura.toml")
+                                       (contains? (assq-ref toml 'err) "TOML"))
+                                  #:name "and names the TOML file and format")
+                     vc)
+                    ((assert-equal #:expect 1 #:got (assq-ref scheme 'exit)
+                                   #:name "a Scheme procedure call in a value exits 1")
+                     vc)
+                    ((assert-true (and (contains? (assq-ref scheme 'err)
+                                                  ".mutastructura.scm")
+                                       (contains? (assq-ref scheme 'err) "Scheme"))
+                                  #:name "and names the Scheme file and format")
+                     vc)
+                    ((assert-false (file-exists? marker)
+                                  #:name "and never evaluates the file's Scheme")
+                     vc)))))))))
+      (lambda ()
+        (remove-config-files! dir)
+        (cleanup-directory! dir))))))
+
+(define (config-escape-error-case vc)
+  "A surrogate escape in a config string is a config error, not a crash."
+  (verdict
+   vc
+   (let ((dir (scratch-directory "config-escape")))
+     (dynamic-wind
+      (lambda () #t)
+      (lambda ()
+        (with-directory
+         dir
+         (lambda ()
+           (let ((bad (string-append "\"" "\\" "xD800;\"")))
+             (let loop ((formats
+                         (list
+                          (list ".mutastructura.yaml" "YAML"
+                                (string-append "database: sqlite3\nconnection: " bad "\n"))
+                          (list ".mutastructura.toml" "TOML"
+                                (string-append "database = \"sqlite3\"\nconnection = " bad "\n"))
+                          (list ".mutastructura.scm" "Scheme"
+                                (string-append "'((database \"sqlite3\") (connection " bad "))\n"))))
+                        (results '()))
+               (if (null? formats)
+                   (reverse results)
+                   (let* ((entry (car formats))
+                          (name (car entry))
+                          (label (cadr entry))
+                          (text (caddr entry)))
+                     (remove-config-files! dir)
+                     (write-config-named! dir name text)
+                     (let ((run (run-main-capture (list "status"))))
+                       (loop
+                        (cdr formats)
+                        (append
+                         results
+                         (list
+                          ((assert-equal #:expect 1 #:got (assq-ref run 'exit)
+                                         #:name (format #f "~a surrogate escape exits 1" label))
+                           vc)
+                          ((assert-true (and (contains? (assq-ref run 'err) name)
+                                             (contains? (assq-ref run 'err) label)
+                                             (not (contains? (assq-ref run 'err)
+                                                             "Backtrace")))
+                                        #:name (format #f "~a names the file and format without a backtrace" label))
+                           vc))))))))))))
+      (lambda ()
+        (remove-config-files! dir)
+        (cleanup-directory! dir))))))
+
+(define (config-yaml-indicator-case vc)
+  "YAML anchors, aliases and tags are refused instead of becoming strings."
+  (verdict
+   vc
+   (let ((dir (scratch-directory "config-yaml-indicator")))
+     (dynamic-wind
+      (lambda () #t)
+      (lambda ()
+        (with-directory
+         dir
+         (lambda ()
+           (let loop ((cases
+                       (list
+                        (list "anchor"
+                              "database: sqlite3\nconnection: &anchor ./app.db\n")
+                        (list "alias"
+                              "database: sqlite3\nconnection: *anchor\n")
+                        (list "tag"
+                              "database: !!str sqlite3\n")))
+                      (results '()))
+             (if (null? cases)
+                 (reverse results)
+                 (let ((case (car cases)))
+                   (remove-config-files! dir)
+                   (write-config-named! dir ".mutastructura.yaml" (cadr case))
+                   (let ((run (run-main-capture (list "status"))))
+                     (loop
+                      (cdr cases)
+                      (append
+                       results
+                       (list
+                        ((assert-equal #:expect 1 #:got (assq-ref run 'exit)
+                                       #:name (format #f "YAML ~a exits 1" (car case)))
+                         vc)
+                        ((assert-true (and (contains? (assq-ref run 'err)
+                                                      ".mutastructura.yaml")
+                                           (contains? (assq-ref run 'err) "YAML"))
+                                      #:name (format #f "YAML ~a names the file and format" (car case)))
+                         vc)))))))))))
+      (lambda ()
+        (remove-config-files! dir)
+        (cleanup-directory! dir))))))
+
 (define (spec)
   (veritas-run #:concurrent? #f
                #:shuffle? #f
@@ -686,6 +1183,30 @@ rows the ledger already holds."
                       (test "a nonstandard migration name is still tracked"
                             #:shuffle? #f
                             custom-name-case)
+                      (test "a configuration file supplies -m, -c, -d and -r"
+                            #:shuffle? #f
+                            config-file-case)
+                      (test "command-line flags override the configuration file"
+                            #:shuffle? #f
+                            config-precedence-case)
+                      (test "the configured connection can come from the environment"
+                            #:shuffle? #f
+                            config-environment-case)
+                      (test "a bad configuration file fails cleanly"
+                            #:shuffle? #f
+                            config-error-case)
+                      (test "configuration files may be JSON, YAML, TOML or Scheme"
+                            #:shuffle? #f
+                            config-formats-case)
+                      (test "bad or conflicting configuration files fail cleanly"
+                            #:shuffle? #f
+                            config-format-error-case)
+                      (test "bad escapes in configuration values fail cleanly"
+                            #:shuffle? #f
+                            config-escape-error-case)
+                      (test "YAML anchors, aliases and tags are refused"
+                            #:shuffle? #f
+                            config-yaml-indicator-case)
                       (test "baseline records state and does not run SQL"
                             #:shuffle? #f
                             baseline-case)

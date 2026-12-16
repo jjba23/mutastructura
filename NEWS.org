@@ -11,6 +11,8 @@ This project adheres loosely to [[https://semver.org/spec/v2.0.0.html][Semantic 
 
 *** Added
 
+- A configuration file in the working directory supplies `migrations`, `connection`, `database` and `resources`, so `-m`, `-c`, `-d` and `-r` are not repeated on every command. It may be `.mutastructura.json`, `.mutastructura.yaml`/`.yml`, `.mutastructura.toml` or `.mutastructura.scm` (a quoted association list parsed with a safe reader and never evaluated); only one file may exist. Command-line flags win over the file; `connection` may be `${ENV_VAR}` or `$ENV_VAR` to read the value from the environment when the connection is used; malformed input, unknown or duplicate keys, non-string values and unset environment variables exit 1.
+- Optional live PostgreSQL and MySQL integration tests cover hooks, baseline and `--lock-timeout`. They are skipped unless `MUTASTRUCTURA_TEST_POSTGRES_URL` or `MUTASTRUCTURA_TEST_MYSQL_URL` is set to a disposable database.
 - `baseline VERSION` records every versioned migration at or below VERSION as applied without running SQL, for adopting a database that already has the schema. It refuses a non-empty ledger without `--force`, supports `--dry-run`, and says plainly that it records state and does not verify the schema.
 - `migrate --sql` prints the migrations as an executable SQL script on stdout, with placeholders substituted and `--target` honoured, without opening a connection. The banner and human report are suppressed, and the script says whether the engine can wrap it in a transaction.
 - `status --format json` and `validate --format json` print the plan as one JSON document with `migrations`, `summary` and `problems`, without the banner or human report.
