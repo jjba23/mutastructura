@@ -26,7 +26,7 @@ makedepends=(
 )
 
 source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
-sha256sums=('685933e1a59b8eab2f495a252333fec3a3527453bc198fc092e7d1eae3f8a96a')
+sha256sums=('0207bd6760fc86f0de007dedffa0a6815702b175914e7d1a8c259b02edb520fa')
 
 # Upstream reads resources from the generic share/resources; several of
 # these packages would clash there, so it moves under share/mutastructura/.
